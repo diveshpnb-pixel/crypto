@@ -2,12 +2,14 @@
 """
 J.A.R.V.I.S. Combined VWAP + 9/21 EMA + 14-RSI Scalping Terminal (`render_bot.py`)
 ------------------------------------------------------------------------------------
+- Starts with 3 Core Coins (BTC, ETH, SOL) + Custom Search & Type Coin Manager
 - Strict 15m Pullback + Closed-Candle Momentum / Rejection Confirmation
 - High-Contrast Transformers-Style Live Wave Background + Transparent Rows/Columns
 - Interactive Wave Density & Ribbon Light Toggles + AI Voice Alert + 24/7 TG Alerts
 """
 
 import os
+import re
 import sys
 import json
 import time
@@ -44,23 +46,91 @@ SEND_STARTUP_MSG = os.getenv("SEND_STARTUP_MSG", "true").strip().lower() in ("1"
 PORT = int(os.getenv("PORT", "10000"))
 
 # =============================================================================
-# 2. TOP 10 FUTURES COINS & CONSTANTS
+# 2. DEFAULT 3 FUTURES COINS & CUSTOM COIN CATALOG
 # =============================================================================
-COINS = [
-    {"sr": 1,  "coin": "BTC",  "pair": "BTCUSDT",  "okx": "BTC-USDT-SWAP",  "name": "Bitcoin"},
-    {"sr": 2,  "coin": "ETH",  "pair": "ETHUSDT",  "okx": "ETH-USDT-SWAP",  "name": "Ethereum"},
-    {"sr": 3,  "coin": "SOL",  "pair": "SOLUSDT",  "okx": "SOL-USDT-SWAP",  "name": "Solana"},
-    {"sr": 4,  "coin": "XRP",  "pair": "XRPUSDT",  "okx": "XRP-USDT-SWAP",  "name": "XRP"},
-    {"sr": 5,  "coin": "BNB",  "pair": "BNBUSDT",  "okx": "BNB-USDT-SWAP",  "name": "BNB"},
-    {"sr": 6,  "coin": "DOGE", "pair": "DOGEUSDT", "okx": "DOGE-USDT-SWAP", "name": "Dogecoin"},
-    {"sr": 7,  "coin": "SUI",  "pair": "SUIUSDT",  "okx": "SUI-USDT-SWAP",  "name": "Sui"},
-    {"sr": 8,  "coin": "ADA",  "pair": "ADAUSDT",  "okx": "ADA-USDT-SWAP",  "name": "Cardano"},
-    {"sr": 9,  "coin": "AVAX", "pair": "AVAXUSDT", "okx": "AVAX-USDT-SWAP", "name": "Avalanche"},
-    {"sr": 10, "coin": "LINK", "pair": "LINKUSDT", "okx": "LINK-USDT-SWAP", "name": "Chainlink"},
+DEFAULT_COINS = [
+    {"coin": "BTC", "pair": "BTCUSDT", "okx": "BTC-USDT-SWAP", "name": "Bitcoin"},
+    {"coin": "ETH", "pair": "ETHUSDT", "okx": "ETH-USDT-SWAP", "name": "Ethereum"},
+    {"coin": "SOL", "pair": "SOLUSDT", "okx": "SOL-USDT-SWAP", "name": "Solana"},
 ]
 
-PAIR_TO_COIN = {c["pair"]: c["coin"] for c in COINS}
-OKX_TO_COIN = {c["okx"]: c["coin"] for c in COINS}
+KNOWN_COIN_NAMES = {
+    "BTC": "Bitcoin",
+    "ETH": "Ethereum",
+    "SOL": "Solana",
+    "XRP": "XRP",
+    "BNB": "BNB",
+    "DOGE": "Dogecoin",
+    "SUI": "Sui",
+    "ADA": "Cardano",
+    "AVAX": "Avalanche",
+    "LINK": "Chainlink",
+    "HYPE": "Hyperliquid",
+    "TON": "Toncoin",
+    "TRX": "TRON",
+    "DOT": "Polkadot",
+    "NEAR": "NEAR Protocol",
+    "APT": "Aptos",
+    "ARB": "Arbitrum",
+    "OP": "Optimism",
+    "INJ": "Injective",
+    "TIA": "Celestia",
+    "PEPE": "Pepe",
+    "WIF": "dogwifhat",
+    "UNI": "Uniswap",
+    "LTC": "Litecoin",
+    "BCH": "Bitcoin Cash",
+    "AAVE": "Aave",
+    "FIL": "Filecoin",
+    "RENDER": "Render",
+    "FET": "Artificial Superintelligence",
+    "POL": "Polygon",
+}
+
+
+def normalize_coin_entry(raw_symbol: str, custom_name: str = "") -> dict | None:
+    if not raw_symbol:
+        return None
+    cleaned = re.sub(r"[^A-Za-z0-9\-/]", "", str(raw_symbol)).upper().strip()
+    if not cleaned:
+        return None
+
+    # Handle inputs like BTC-USDT-SWAP, BTC/USDT, or BTCUSDT
+    if cleaned.endswith("-USDT-SWAP"):
+        base = cleaned[:-10]
+    elif "/" in cleaned:
+        base = cleaned.split("/", 1)[0]
+    elif cleaned.endswith("USDT") and len(cleaned) > 4:
+        base = cleaned[:-4]
+    else:
+        base = cleaned.replace("-", "")
+
+    base = re.sub(r"[^A-Z0-9]", "", base)
+    if not base or len(base) > 15:
+        return None
+
+    name = (custom_name or "").strip() or KNOWN_COIN_NAMES.get(base, f"{base} Perpetual")
+    return {
+        "coin": base,
+        "pair": f"{base}USDT",
+        "okx": f"{base}-USDT-SWAP",
+        "name": name,
+    }
+
+
+def get_active_coins_snapshot() -> list[dict]:
+    with STATE_LOCK:
+        items = [dict(c) for c in ACTIVE_COINS]
+    for idx, item in enumerate(items, start=1):
+        item["sr"] = idx
+    return items
+
+
+def build_coin_lookup_maps(coins_list: list[dict]) -> tuple[dict[str, str], dict[str, str]]:
+    pair_map = {c["pair"]: c["coin"] for c in coins_list}
+    okx_map = {c["okx"]: c["coin"] for c in coins_list}
+    return pair_map, okx_map
+
 
 TF_MS = {"5m": 5 * 60 * 1000, "15m": 15 * 60 * 1000, "1h": 60 * 60 * 1000}
 OKX_BAR = {"5m": "5m", "15m": "15m", "1h": "1H"}
@@ -68,11 +138,13 @@ RSI_PERIOD = 14
 IST = timezone(timedelta(hours=5, minutes=30))
 
 SESSION = requests.Session()
-SESSION.headers.update({"User-Agent": "JARVIS-Strict-15m-Bot/2.3"})
+SESSION.headers.update({"User-Agent": "JARVIS-Strict-15m-Bot/2.4"})
 
 STATE_LOCK = threading.Lock()
 RESCAN_EVENT = threading.Event()
 FORCE_HISTORY_SYNC = threading.Event()
+
+ACTIVE_COINS: list[dict] = [dict(c) for c in DEFAULT_COINS]
 
 SHARED_STATE = {
     "started_at": datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST"),
@@ -356,21 +428,29 @@ def fetch_candles_with_failover(item: dict, tf: str):
     raise RuntimeError(f"All providers failed for {item['pair']} ({last_err})")
 
 
-def fetch_live_prices_batch() -> tuple[str, dict[str, float]]:
+def fetch_live_prices_batch(coins_list: list[dict]) -> tuple[str, dict[str, float]]:
+    if not coins_list:
+        return "Idle", {}
+    pair_to_coin, okx_to_coin = build_coin_lookup_maps(coins_list)
+    min_hits = 1 if len(coins_list) <= 2 else max(2, len(coins_list) // 2)
+
     try:
-        symbols_param = json.dumps([c["pair"] for c in COINS], separators=(",", ":"))
+        symbols_param = json.dumps([c["pair"] for c in coins_list], separators=(",", ":"))
         r = SESSION.get(
             "https://data-api.binance.vision/api/v3/ticker/price",
             params={"symbols": symbols_param},
             timeout=2.5,
         )
         r.raise_for_status()
+        rows = r.json()
+        if isinstance(rows, dict):
+            rows = [rows]
         prices = {}
-        for row in r.json():
-            ck = PAIR_TO_COIN.get(row.get("symbol"))
+        for row in rows:
+            ck = pair_to_coin.get(row.get("symbol"))
             if ck and row.get("price") is not None:
                 prices[ck] = float(row["price"])
-        if len(prices) >= 5:
+        if len(prices) >= min_hits:
             return "Binance Vision (2s Live)", prices
     except Exception:
         pass
@@ -384,10 +464,10 @@ def fetch_live_prices_batch() -> tuple[str, dict[str, float]]:
         r.raise_for_status()
         mids = r.json()
         prices = {}
-        for item in COINS:
+        for item in coins_list:
             if item["coin"] in mids:
                 prices[item["coin"]] = float(mids[item["coin"]])
-        if len(prices) >= 5:
+        if len(prices) >= min_hits:
             return "Hyperliquid Perps (2s Live)", prices
     except Exception:
         pass
@@ -401,10 +481,10 @@ def fetch_live_prices_batch() -> tuple[str, dict[str, float]]:
         r.raise_for_status()
         prices = {}
         for row in r.json().get("data", []):
-            ck = OKX_TO_COIN.get(row.get("instId"))
+            ck = okx_to_coin.get(row.get("instId"))
             if ck and row.get("last") is not None:
                 prices[ck] = float(row["last"])
-        if len(prices) >= 5:
+        if len(prices) >= min_hits:
             return "OKX Perps (2s Live)", prices
     except Exception:
         pass
@@ -414,10 +494,10 @@ def fetch_live_prices_batch() -> tuple[str, dict[str, float]]:
         r.raise_for_status()
         prices = {}
         for row in r.json():
-            ck = PAIR_TO_COIN.get(row.get("symbol"))
+            ck = pair_to_coin.get(row.get("symbol"))
             if ck and row.get("markPrice") is not None:
                 prices[ck] = float(row["markPrice"])
-        if len(prices) >= 5:
+        if len(prices) >= min_hits:
             return "Binance Futures (2s Live)", prices
     except Exception:
         pass
@@ -561,12 +641,13 @@ def format_signal_msg(item: dict, side: str, price: float, rsi: float, vwap: flo
 # =============================================================================
 # 6. 2-SECOND 24/7 BACKGROUND SCANNER THREAD
 # =============================================================================
-def seed_initial_snapshot():
-    feed, prices = fetch_live_prices_batch()
+def seed_initial_snapshot(coins_list: list[dict] | None = None):
+    active = coins_list if coins_list is not None else get_active_coins_snapshot()
+    feed, prices = fetch_live_prices_batch(active)
     if not prices:
         return
     rows = []
-    for item in COINS:
+    for item in active:
         ck = item["coin"]
         px = prices.get(ck)
         if px is None:
@@ -595,13 +676,17 @@ def seed_initial_snapshot():
         })
     if rows:
         with STATE_LOCK:
-            if not SHARED_STATE["coins"]:
-                SHARED_STATE["coins"] = rows
-                SHARED_STATE["last_scan"] = now_ist_str()
-                SHARED_STATE["active_feed"] = feed or "Live"
+            SHARED_STATE["coins"] = rows
+            SHARED_STATE["last_scan"] = now_ist_str()
+            SHARED_STATE["active_feed"] = feed or "Live"
 
 
-def sync_all_candle_histories(tf: str, coin_cache: dict):
+def sync_all_candle_histories(tf: str, coin_cache: dict, coins_list: list[dict]):
+    active_symbols = {c["coin"] for c in coins_list}
+    for ck in list(coin_cache.keys()):
+        if ck not in active_symbols:
+            del coin_cache[ck]
+
     funding_map = fetch_funding_map()
 
     def load_one(item):
@@ -640,8 +725,8 @@ def sync_all_candle_histories(tf: str, coin_cache: dict):
             "funding": funding_map.get(item["coin"]),
         }
 
-    with ThreadPoolExecutor(max_workers=10) as pool:
-        futures = [pool.submit(load_one, item) for item in COINS]
+    with ThreadPoolExecutor(max_workers=max(4, min(16, len(coins_list) or 3))) as pool:
+        futures = [pool.submit(load_one, item) for item in coins_list]
         for fut in futures:
             try:
                 ck, data = fut.result()
@@ -658,39 +743,69 @@ def scanner_worker():
     last_history_sync = 0.0
     last_synced_tf = None
     last_candle_bucket = 0
+    last_coin_set = tuple(c["coin"] for c in get_active_coins_snapshot())
 
     while True:
         cycle_start = time.time()
         with STATE_LOCK:
             cfg = dict(CONFIG)
 
+        coins_list = get_active_coins_snapshot()
+        cur_coin_set = tuple(c["coin"] for c in coins_list)
+        coins_changed = cur_coin_set != last_coin_set
+        last_coin_set = cur_coin_set
+
         tf = cfg["timeframe"]
         cooldown_sec = max(1, cfg["cooldown_min"]) * 60
         now_ms = int(time.time() * 1000)
         cur_bucket = now_ms // TF_MS[tf]
 
+        missing_cache = any(c["coin"] not in coin_cache for c in coins_list)
+
         need_sync = (
             FORCE_HISTORY_SYNC.is_set()
+            or coins_changed
+            or missing_cache
             or (tf != last_synced_tf)
             or (cur_bucket > last_candle_bucket)
             or (time.time() - last_history_sync >= HISTORY_SYNC_SEC)
-            or (len(coin_cache) < len(COINS))
         )
 
         if need_sync:
             FORCE_HISTORY_SYNC.clear()
-            sync_all_candle_histories(tf, coin_cache)
+            sync_all_candle_histories(tf, coin_cache, coins_list)
             last_history_sync = time.time()
             last_synced_tf = tf
             last_candle_bucket = cur_bucket
 
-        batch_feed, live_prices = fetch_live_prices_batch()
+        batch_feed, live_prices = fetch_live_prices_batch(coins_list)
 
         scanned_rows = []
-        for item in COINS:
+        for item in coins_list:
             ck = item["coin"]
             c = coin_cache.get(ck)
             if not c or not c.get("loaded"):
+                scanned_rows.append({
+                    "sr": item["sr"],
+                    "coin": ck,
+                    "pair": item["pair"],
+                    "name": item["name"],
+                    "price": live_prices.get(ck),
+                    "prevClose": None,
+                    "changePct": 0.0,
+                    "vwap": None,
+                    "vwapDiffPct": 0.0,
+                    "ema9": None,
+                    "ema21": None,
+                    "emaTrend": "NEUTRAL",
+                    "scalpCode": "WAIT",
+                    "scalpLabel": "SYNCING...",
+                    "candleNote": "Syncing...",
+                    "funding": None,
+                    "rsi": None,
+                    "signal": "LOAD",
+                    "source": batch_feed or "Syncing",
+                })
                 continue
 
             price = live_prices.get(ck, c.get("last_price"))
@@ -787,7 +902,7 @@ def scanner_worker():
 
 
 # =============================================================================
-# 7. EMBEDDED HTML DASHBOARD (DENSITY + RIBBON LIGHT CONTROLS)
+# 7. EMBEDDED HTML DASHBOARD (3 DEFAULT COINS + CUSTOM SEARCH & TYPE)
 # =============================================================================
 DASHBOARD_HTML = r"""<!DOCTYPE html>
 <html lang="en">
@@ -849,7 +964,50 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     .controls-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px 0; border-top: 1px solid rgba(56, 189, 248, 0.16); }
     .control-group { display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--border); border-radius: 8px; padding: 4px 8px; font-size: 12px; }
     input[type="number"] { background: rgba(4, 12, 24, 0.38); color: var(--text-main); border: 1px solid var(--border-light); border-radius: 6px; padding: 3px 4px; width: 54px; text-align: center; font-weight: 700; }
+    .coin-search-wrap { position: relative; display: inline-flex; align-items: center; gap: 6px; }
+    .coin-search-input {
+      background: rgba(4, 12, 24, 0.55);
+      color: var(--text-main);
+      border: 1px solid var(--cyan-border);
+      border-radius: 6px;
+      padding: 4px 8px;
+      width: 175px;
+      font-size: 12px;
+      font-weight: 600;
+      outline: none;
+    }
+    .coin-search-input::placeholder { color: var(--text-dim); font-weight: 400; }
+    .coin-search-input:focus { border-color: var(--cyan-light); box-shadow: 0 0 0 2px rgba(6, 182, 212, 0.2); }
+    .coin-suggestions {
+      display: none;
+      position: absolute;
+      top: calc(100% + 6px);
+      left: 0;
+      min-width: 245px;
+      max-height: 240px;
+      overflow-y: auto;
+      z-index: 80;
+      background: rgba(4, 14, 28, 0.96);
+      border: 1px solid var(--border-light);
+      border-radius: 8px;
+      box-shadow: 0 12px 28px rgba(0, 0, 0, 0.75);
+      backdrop-filter: blur(8px);
+    }
+    .coin-suggestions.open { display: block; }
+    .coin-sugg-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 7px 10px;
+      font-size: 12px;
+      cursor: pointer;
+      border-bottom: 1px solid rgba(56, 189, 248, 0.12);
+    }
+    .coin-sugg-item:last-child { border-bottom: none; }
+    .coin-sugg-item:hover { background: rgba(6, 182, 212, 0.18); }
     .btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; padding: 6px 12px; border-radius: 8px; font-size: 12px; font-weight: 600; cursor: pointer; border: 1px solid var(--border-light); background: rgba(6, 15, 30, 0.25); color: var(--text-main); text-decoration: none; }
+    .btn-add-coin { padding: 4px 10px; font-size: 11px; background: rgba(6, 182, 212, 0.2); color: var(--cyan-light); border-color: var(--cyan-border); border-radius: 6px; }
+    .btn-del-coin { padding: 2px 6px; font-size: 11px; margin-left: 6px; background: rgba(244, 63, 94, 0.14); color: #fda4af; border-color: rgba(244, 63, 94, 0.35); border-radius: 5px; }
     .btn-tf { padding: 5px 10px; border: 1px solid transparent; background: transparent; color: var(--text-muted); border-radius: 6px; }
     .btn-tf.active { background: rgba(16, 185, 129, 0.18); color: #34d399; border-color: var(--green-border); }
     .btn-vwap.active { background: rgba(245, 158, 11, 0.16); color: #fcd34d; border-color: var(--amber-border); }
@@ -905,7 +1063,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             <div class="brand-title">
               <span>Strict 15m VWAP + 9/21 EMA + 14-RSI Terminal</span>
               <span id="headerTfBadge" class="pill pill-tf mono">15M</span>
-              <span class="pill pill-cloud mono">CLEAR WAVE + TRANSPARENT GRID</span>
+              <span id="headerCoinCountBadge" class="pill pill-cloud mono">3 COINS • CUSTOM SEARCH</span>
             </div>
             <div class="brand-sub">Session VWAP (UTC) + 9/21 EMA (±0.15%) + Closed Candle Wick/Close + Wilder's 14-RSI + AI Voice Alerts</div>
           </div>
@@ -925,6 +1083,13 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           <button type="button" data-tf="15m" class="btn btn-tf active">15m</button>
           <button type="button" data-tf="1h" class="btn btn-tf">1h</button>
         </div>
+        <div class="control-group">
+          <div class="coin-search-wrap">
+            <input id="coinSearchInput" type="text" class="coin-search-input mono" placeholder="Search or type coin (e.g. XRP)..." autocomplete="off" />
+            <button id="addCoinBtn" type="button" class="btn btn-add-coin mono">+ Add</button>
+            <div id="coinSuggestions" class="coin-suggestions"></div>
+          </div>
+        </div>
         <div class="control-group"><label for="longThInput" class="text-green">Long RSI &lt;</label><input id="longThInput" type="number" min="10" max="55" value="35" class="mono text-green" /></div>
         <div class="control-group"><label for="shortThInput" class="text-red">Short RSI &gt;</label><input id="shortThInput" type="number" min="45" max="90" value="70" class="mono text-red" /></div>
         <div class="control-group"><label for="pullbackInput" class="text-cyan">Pullback ± %</label><input id="pullbackInput" type="number" step="0.05" min="0.05" max="2.0" value="0.15" class="mono text-cyan" /></div>
@@ -941,9 +1106,9 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   <main class="main container">
     <section class="kpi-grid">
       <div class="kpi-card"><div class="kpi-top"><span>Live Sync</span><span id="kpiTfTag" class="mono text-cyan">15m</span></div><div id="kpiSyncTime" class="kpi-val mono" style="font-size: 16px;">--:--:-- IST</div><div id="kpiFeedDetail" class="kpi-sub">Loading...</div></div>
-      <div class="kpi-card"><div class="kpi-top"><span>Strict Pullbacks</span><span id="kpiPbTag" class="text-cyan mono">±0.15%</span></div><div class="kpi-val mono"><span id="kpiScalpCount" class="text-cyan">0</span><span class="text-dim" style="font-size: 12px;">/ 10</span></div><div id="kpiScalpSub" class="kpi-sub">RSI 48–62 L / 38–52 S + Wick</div></div>
-      <div class="kpi-card"><div class="kpi-top"><span>RSI Long Signals</span><span class="text-green">LIVE</span></div><div class="kpi-val mono"><span id="kpiLongCount" class="text-green">0</span><span class="text-dim" style="font-size: 12px;">/ 10</span></div><div class="kpi-sub">Oversold + VWAP + Funding</div></div>
-      <div class="kpi-card"><div class="kpi-top"><span>RSI Short Signals</span><span class="text-red">LIVE</span></div><div class="kpi-val mono"><span id="kpiShortCount" class="text-red">0</span><span class="text-dim" style="font-size: 12px;">/ 10</span></div><div class="kpi-sub">Overbought + VWAP + Funding</div></div>
+      <div class="kpi-card"><div class="kpi-top"><span>Strict Pullbacks</span><span id="kpiPbTag" class="text-cyan mono">±0.15%</span></div><div class="kpi-val mono"><span id="kpiScalpCount" class="text-cyan">0</span><span id="kpiScalpTotal" class="text-dim" style="font-size: 12px;">/ 3</span></div><div id="kpiScalpSub" class="kpi-sub">RSI 48–62 L / 38–52 S + Wick</div></div>
+      <div class="kpi-card"><div class="kpi-top"><span>RSI Long Signals</span><span class="text-green">LIVE</span></div><div class="kpi-val mono"><span id="kpiLongCount" class="text-green">0</span><span id="kpiLongTotal" class="text-dim" style="font-size: 12px;">/ 3</span></div><div class="kpi-sub">Oversold + VWAP + Funding</div></div>
+      <div class="kpi-card"><div class="kpi-top"><span>RSI Short Signals</span><span class="text-red">LIVE</span></div><div class="kpi-val mono"><span id="kpiShortCount" class="text-red">0</span><span id="kpiShortTotal" class="text-dim" style="font-size: 12px;">/ 3</span></div><div class="kpi-sub">Overbought + VWAP + Funding</div></div>
       <div class="kpi-card"><div class="kpi-top"><span>Most Oversold</span><span class="text-green mono">Lowest RSI</span></div><div class="kpi-val"><span id="kpiOversoldCoin" style="font-size: 16px;">--</span><span id="kpiOversoldRsi" class="mono text-green">--</span></div><div id="kpiOversoldPrice" class="kpi-sub mono">Mark: --</div></div>
       <div class="kpi-card"><div class="kpi-top"><span>Most Overbought</span><span class="text-red mono">Highest RSI</span></div><div class="kpi-val"><span id="kpiOverboughtCoin" style="font-size: 16px;">--</span><span id="kpiOverboughtRsi" class="mono text-red">--</span></div><div id="kpiOverboughtPrice" class="kpi-sub mono">Mark: --</div></div>
     </section>
@@ -953,11 +1118,25 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   <script>
     (() => {
       'use strict';
-      const STORAGE_TRADES = 'top10_futures_rsi_v3_trades';
+      const STORAGE_TRADES = 'top3_futures_rsi_v4_trades';
+      const COIN_CATALOG = [
+        { coin: 'BTC', name: 'Bitcoin' }, { coin: 'ETH', name: 'Ethereum' }, { coin: 'SOL', name: 'Solana' },
+        { coin: 'XRP', name: 'XRP' }, { coin: 'BNB', name: 'BNB' }, { coin: 'DOGE', name: 'Dogecoin' },
+        { coin: 'SUI', name: 'Sui' }, { coin: 'ADA', name: 'Cardano' }, { coin: 'AVAX', name: 'Avalanche' },
+        { coin: 'LINK', name: 'Chainlink' }, { coin: 'HYPE', name: 'Hyperliquid' }, { coin: 'TON', name: 'Toncoin' },
+        { coin: 'TRX', name: 'TRON' }, { coin: 'DOT', name: 'Polkadot' }, { coin: 'NEAR', name: 'NEAR Protocol' },
+        { coin: 'APT', name: 'Aptos' }, { coin: 'ARB', name: 'Arbitrum' }, { coin: 'OP', name: 'Optimism' },
+        { coin: 'INJ', name: 'Injective' }, { coin: 'TIA', name: 'Celestia' }, { coin: 'PEPE', name: 'Pepe' },
+        { coin: 'WIF', name: 'dogwifhat' }, { coin: 'UNI', name: 'Uniswap' }, { coin: 'LTC', name: 'Litecoin' },
+        { coin: 'BCH', name: 'Bitcoin Cash' }, { coin: 'AAVE', name: 'Aave' }, { coin: 'FIL', name: 'Filecoin' },
+        { coin: 'RENDER', name: 'Render' }, { coin: 'FET', name: 'ASI Alliance' }, { coin: 'POL', name: 'Polygon' }
+      ];
+      const DEFAULT_SYMS = new Set(['BTC', 'ETH', 'SOL']);
       const WAVE_MODES = ['HIGH', 'MED', 'LOW'];
       const LIGHT_MODES = ['HIGH', 'MED', 'LOW'];
       let cfg = { timeframe: '15m', long_th: 35, short_th: 70, pullback_pct: 0.15, vwap_filter: true, funding_filter: true, scalp_alerts: true };
       let coins = [];
+      let activeCoinSymbols = ['BTC', 'ETH', 'SOL'];
       let voiceEnabled = true;
       let userUnlockedAudio = false;
       let waveDensityIdx = 0;
@@ -998,6 +1177,102 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         if ('speechSynthesis' in window) window.speechSynthesis.getVoices();
       }, { passive: true });
 
+      const searchInput = document.getElementById('coinSearchInput');
+      const suggBox = document.getElementById('coinSuggestions');
+
+      function renderSuggestions(query) {
+        const q = String(query || '').trim().toUpperCase().replace(/USDT$|-USDT-SWAP$|\/USDT$/i, '');
+        const activeSet = new Set(activeCoinSymbols);
+        const matches = COIN_CATALOG.filter(item => {
+          if (!q) return !activeSet.has(item.coin);
+          return (item.coin.includes(q) || item.name.toUpperCase().includes(q));
+        }).slice(0, 8);
+
+        let html = '';
+        if (q && !COIN_CATALOG.some(x => x.coin === q)) {
+          const already = activeSet.has(q);
+          html += `<div class="coin-sugg-item" data-pick-coin="${q}">
+            <span><strong class="mono text-cyan">${q}USDT</strong> <span class="text-muted">Custom Ticker</span></span>
+            <span class="mono ${already ? 'text-dim' : 'text-green'}">${already ? 'ACTIVE' : '+ ADD'}</span>
+          </div>`;
+        }
+        html += matches.map(item => {
+          const already = activeSet.has(item.coin);
+          return `<div class="coin-sugg-item" data-pick-coin="${item.coin}" data-pick-name="${item.name}">
+            <span><strong class="mono">${item.coin}USDT</strong> <span class="text-muted">${item.name}</span></span>
+            <span class="mono ${already ? 'text-dim' : 'text-cyan'}">${already ? 'ACTIVE' : '+ ADD'}</span>
+          </div>`;
+        }).join('');
+
+        if (!html) {
+          html = `<div class="coin-sugg-item"><span class="text-muted">Type any coin symbol and press Enter</span></div>`;
+        }
+        suggBox.innerHTML = html;
+        suggBox.classList.add('open');
+      }
+
+      async function addCustomCoin(rawVal, customName = '') {
+        const cleaned = String(rawVal || '').trim().toUpperCase().replace(/[^A-Z0-9\-/]/g, '');
+        if (!cleaned) {
+          toast('Type a coin symbol first (e.g. XRP or DOGE)');
+          return;
+        }
+        try {
+          const r = await fetch('/api/coins', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ action: 'add', symbol: cleaned, name: customName })
+          });
+          const d = await r.json();
+          if (d.ok) {
+            searchInput.value = '';
+            suggBox.classList.remove('open');
+            toast(`Added ${d.added?.pair || cleaned} — syncing live data`);
+            await poll();
+          } else {
+            toast(d.error || 'Could not add coin');
+          }
+        } catch {
+          toast('Network error adding coin');
+        }
+      }
+
+      async function removeCustomCoin(sym) {
+        try {
+          const r = await fetch('/api/coins', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ action: 'remove', symbol: sym })
+          });
+          const d = await r.json();
+          if (d.ok) {
+            toast(`Removed ${sym}USDT`);
+            await poll();
+          } else {
+            toast(d.error || 'Cannot remove coin');
+          }
+        } catch {}
+      }
+
+      searchInput.addEventListener('focus', () => renderSuggestions(searchInput.value));
+      searchInput.addEventListener('input', () => renderSuggestions(searchInput.value));
+      searchInput.addEventListener('keydown', e => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          addCustomCoin(searchInput.value);
+        } else if (e.key === 'Escape') {
+          suggBox.classList.remove('open');
+        }
+      });
+      document.getElementById('addCoinBtn').addEventListener('click', () => addCustomCoin(searchInput.value));
+      suggBox.addEventListener('click', e => {
+        const row = e.target.closest('[data-pick-coin]');
+        if (row) addCustomCoin(row.dataset.pickCoin, row.dataset.pickName || '');
+      });
+      document.addEventListener('click', e => {
+        if (!e.target.closest('.coin-search-wrap')) suggBox.classList.remove('open');
+      });
+
       async function poll() {
         try {
           const r = await fetch('/api/state', { cache: 'no-store' });
@@ -1007,6 +1282,14 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           document.getElementById('liveTimestamp').textContent = d.last_scan || '--';
           document.getElementById('kpiSyncTime').textContent = d.last_scan || '--';
           document.getElementById('kpiFeedDetail').textContent = d.active_feed || 'Connected';
+          if (Array.isArray(d.active_coins)) {
+            activeCoinSymbols = d.active_coins.map(x => x.coin);
+            const cnt = activeCoinSymbols.length;
+            document.getElementById('headerCoinCountBadge').textContent = `${cnt} ${cnt === 1 ? 'COIN' : 'COINS'} • CUSTOM SEARCH`;
+            document.getElementById('kpiScalpTotal').textContent = `/ ${cnt}`;
+            document.getElementById('kpiLongTotal').textContent = `/ ${cnt}`;
+            document.getElementById('kpiShortTotal').textContent = `/ ${cnt}`;
+          }
           if (d.config) {
             cfg = d.config;
             const pb = Number(cfg.pullback_pct ?? 0.15);
@@ -1072,9 +1355,11 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
                 : (c.scalpCode === 'BULL_TREND' || c.scalpCode === 'BEAR_TREND') ? 'badge-cyan'
                 : 'badge-neutral';
               const emaBull = c.ema9 != null && c.ema21 != null && c.ema9 >= c.ema21;
+              const canDelete = !DEFAULT_SYMS.has(c.coin) && coins.length > 1;
+              const delBtn = canDelete ? `<button type="button" class="btn btn-del-coin" data-del-c="${c.coin}" title="Remove coin">×</button>` : '';
               return `<tr>
                 <td class="mono text-dim">#${c.sr}</td>
-                <td><strong class="mono">${c.pair}</strong><div class="text-muted" style="font-size:11px;">${c.name}</div></td>
+                <td><strong class="mono">${c.pair}</strong>${delBtn}<div class="text-muted" style="font-size:11px;">${c.name}</div></td>
                 <td class="text-right mono" style="font-weight:700;">$${fmtP(c.price)}</td>
                 <td class="text-right mono ${c.vwapDiffPct >= 0 ? 'text-green' : 'text-red'}">$${fmtP(c.vwap)} (${fmtPct(c.vwapDiffPct)})</td>
                 <td class="text-right mono">
@@ -1143,6 +1428,11 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       });
 
       document.addEventListener('click', e => {
+        const delBtn = e.target.closest('[data-del-c]');
+        if (delBtn) {
+          removeCustomCoin(delBtn.dataset.delC);
+          return;
+        }
         const b = e.target.closest('[data-add-c]');
         if (b) {
           const c = coins.find(x => x.coin === b.dataset.addC);
@@ -1331,6 +1621,7 @@ class WebTerminalHandler(BaseHTTPRequestHandler):
             self.wfile.write(txt)
             return
         if path == "/api/state":
+            active_list = get_active_coins_snapshot()
             with STATE_LOCK:
                 snapshot = {
                     "started_at": SHARED_STATE["started_at"],
@@ -1341,6 +1632,7 @@ class WebTerminalHandler(BaseHTTPRequestHandler):
                     "alerts_sent": SHARED_STATE["alerts_sent"],
                     "tg_configured": SHARED_STATE["tg_configured"],
                     "config": dict(CONFIG),
+                    "active_coins": active_list,
                     "coins": list(SHARED_STATE["coins"]),
                     "alert_history": list(SHARED_STATE["alert_history"]),
                 }
@@ -1360,6 +1652,40 @@ class WebTerminalHandler(BaseHTTPRequestHandler):
             body = json.loads(raw_body.decode("utf-8"))
         except Exception:
             body = {}
+
+        if path == "/api/coins":
+            action = str(body.get("action", "add")).strip().lower()
+            if action == "remove":
+                target_sym = re.sub(r"[^A-Za-z0-9]", "", str(body.get("symbol", ""))).upper()
+                with STATE_LOCK:
+                    if len(ACTIVE_COINS) <= 1:
+                        self._send_json({"ok": False, "error": "At least 1 coin must stay active"}, status=400)
+                        return
+                    before = len(ACTIVE_COINS)
+                    ACTIVE_COINS[:] = [c for c in ACTIVE_COINS if c["coin"] != target_sym]
+                    if len(ACTIVE_COINS) == before:
+                        self._send_json({"ok": False, "error": f"{target_sym} not found"}, status=404)
+                        return
+                    SHARED_STATE["coins"] = [r for r in SHARED_STATE["coins"] if r.get("coin") != target_sym]
+                FORCE_HISTORY_SYNC.set()
+                RESCAN_EVENT.set()
+                self._send_json({"ok": True, "active_coins": get_active_coins_snapshot()})
+                return
+
+            entry = normalize_coin_entry(body.get("symbol", ""), body.get("name", ""))
+            if not entry:
+                self._send_json({"ok": False, "error": "Enter a valid coin symbol (e.g. XRP, DOGE, SUI)"}, status=400)
+                return
+
+            with STATE_LOCK:
+                existing = next((c for c in ACTIVE_COINS if c["coin"] == entry["coin"]), None)
+                if not existing:
+                    ACTIVE_COINS.append(entry)
+
+            FORCE_HISTORY_SYNC.set()
+            RESCAN_EVENT.set()
+            self._send_json({"ok": True, "added": entry, "active_coins": get_active_coins_snapshot()})
+            return
 
         if path == "/api/config":
             with STATE_LOCK:
