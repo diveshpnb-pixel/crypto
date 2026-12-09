@@ -31,7 +31,7 @@ TG_CHAT_ID_2 = os.getenv("TG_CHAT_ID_2", "").strip()
 
 CONFIG = {
     "timeframe": os.getenv("TIMEFRAME", "15m").strip() or "15m",
-    "long_th": float(os.getenv("LONG_RSI_TH", "35")),
+    "long_th": float(os.getenv("LONG_RSI_TH", "30")),
     "short_th": float(os.getenv("SHORT_RSI_TH", "70")),
     "pullback_pct": float(os.getenv("PULLBACK_PCT", "0.15")),
     "vwap_filter": os.getenv("VWAP_FILTER_ENABLED", "true").strip().lower() in ("1", "true", "yes", "on"),
