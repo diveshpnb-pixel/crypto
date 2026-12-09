@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-J.A.R.V.I.S. Combined VWAP + 9/21 EMA + 14-RSI Scalping Terminal (`render_bot.py`)
+Combined VWAP + 9/21 EMA + 14-RSI Scalping Terminal (`render_bot.py`)
 ------------------------------------------------------------------------------------
 - Starts with 3 Core Coins (BTC, ETH, SOL) + Custom Search & Type Coin Manager
 - Strict 15m Pullback + Closed-Candle Momentum / Rejection Confirmation
