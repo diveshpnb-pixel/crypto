@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """
-Combined VWAP + 9/21 EMA + 14-RSI Scalping Terminal (`render_bot.py`)
+Combined VWAP + 9/21 EMA + 14-RSI + Traditional Pivot Scalping Terminal (`render_bot.py`)
 ------------------------------------------------------------------------------------
 - Starts with 3 Core Coins (BTC, ETH, SOL) + Custom Search & Type Coin Manager
 - Strict 15m Pullback + Closed-Candle Momentum / Rejection Confirmation
+- Traditional (Floor) Pivot Points (P, R1-R3, S1-S3) from Previous UTC Day
 - High-Contrast Transformers-Style Live Wave Background + Transparent Rows/Columns
 - Interactive Wave Density & Ribbon Light Toggles + AI Voice Alert + 24/7 TG Alerts
 """
@@ -36,6 +37,7 @@ CONFIG = {
     "pullback_pct": float(os.getenv("PULLBACK_PCT", "0.15")),
     "vwap_filter": os.getenv("VWAP_FILTER_ENABLED", "true").strip().lower() in ("1", "true", "yes", "on"),
     "funding_filter": os.getenv("FUNDING_FILTER_ENABLED", "true").strip().lower() in ("1", "true", "yes", "on"),
+    "pivot_filter": os.getenv("PIVOT_FILTER_ENABLED", "false").strip().lower() in ("1", "true", "yes", "on"),
     "scalp_alerts": os.getenv("SCALP_ALERTS_ENABLED", "true").strip().lower() in ("1", "true", "yes", "on"),
     "cooldown_min": int(os.getenv("TG_COOLDOWN_MIN", "15")),
 }
@@ -95,7 +97,6 @@ def normalize_coin_entry(raw_symbol: str, custom_name: str = "") -> dict | None:
     if not cleaned:
         return None
 
-    # Handle inputs like BTC-USDT-SWAP, BTC/USDT, or BTCUSDT
     if cleaned.endswith("-USDT-SWAP"):
         base = cleaned[:-10]
     elif "/" in cleaned:
@@ -138,7 +139,7 @@ RSI_PERIOD = 14
 IST = timezone(timedelta(hours=5, minutes=30))
 
 SESSION = requests.Session()
-SESSION.headers.update({"User-Agent": "JARVIS-Strict-15m-Bot/2.4"})
+SESSION.headers.update({"User-Agent": "JARVIS-Strict-15m-Bot/2.5"})
 
 STATE_LOCK = threading.Lock()
 RESCAN_EVENT = threading.Event()
@@ -160,7 +161,7 @@ SHARED_STATE = {
 
 
 # =============================================================================
-# 3. FORMATTING & TECHNICAL MATH
+# 3. FORMATTING & TECHNICAL MATH (INCLUDING TRADITIONAL PIVOT POINTS)
 # =============================================================================
 def fmt_price(v) -> str:
     if v is None or math.isnan(v):
@@ -200,6 +201,54 @@ def get_utc_day_start_ms(ts_ms: int) -> int:
     dt = datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc)
     day_start = datetime(dt.year, dt.month, dt.day, tzinfo=timezone.utc)
     return int(day_start.timestamp() * 1000)
+
+
+def compute_traditional_pivots(high: float, low: float, close: float) -> dict | None:
+    if None in (high, low, close):
+        return None
+    p = (high + low + close) / 3.0
+    r1 = (2.0 * p) - low
+    s1 = (2.0 * p) - high
+    r2 = p + (high - low)
+    s2 = p - (high - low)
+    r3 = high + 2.0 * (p - low)
+    s3 = low - 2.0 * (high - p)
+    return {
+        "p": p,
+        "r1": r1,
+        "r2": r2,
+        "r3": r3,
+        "s1": s1,
+        "s2": s2,
+        "s3": s3,
+    }
+
+
+def classify_pivot_zone(price: float, pivots: dict | None) -> str:
+    if price is None or not pivots:
+        return "N/A"
+    p, r1, r2, r3, s1, s2, s3 = (
+        pivots["p"], pivots["r1"], pivots["r2"], pivots["r3"],
+        pivots["s1"], pivots["s2"], pivots["s3"],
+    )
+    tol = max(p * 0.0015, 1e-9)
+    if abs(price - p) <= tol:
+        return "AT P"
+    if price >= r3:
+        return "ABOVE R3"
+    if price >= r2:
+        return "R2-R3"
+    if price >= r1:
+        return "R1-R2"
+    if price > p:
+        return "P-R1"
+    if price <= s3:
+        return "BELOW S3"
+    if price <= s2:
+        return "S3-S2"
+    if price <= s1:
+        return "S2-S1"
+    return "S1-P"
 
 
 def compute_ema_series(closes: list[float], period: int) -> list[float]:
@@ -314,7 +363,7 @@ def evaluate_closed_candle_confirmation(last_closed: dict, prev_closed: dict, la
 
 
 # =============================================================================
-# 4. MULTI-SOURCE CANDLE & 2-SECOND BATCH TICKER FETCHERS
+# 4. MULTI-SOURCE CANDLE, DAILY PIVOT & 2-SECOND BATCH TICKER FETCHERS
 # =============================================================================
 def candle_limit(tf: str) -> int:
     return 300 if tf == "5m" else 120
@@ -351,7 +400,7 @@ def fetch_funding_map() -> dict[str, float]:
     return funding
 
 
-def fetch_binance(item: dict, tf: str, is_futures: bool = False):
+def fetch_binance(item: dict, tf: str, is_futures: bool = False, limit: int | None = None):
     base = (
         "https://fapi.binance.com/fapi/v1/klines"
         if is_futures
@@ -359,12 +408,12 @@ def fetch_binance(item: dict, tf: str, is_futures: bool = False):
     )
     r = SESSION.get(
         base,
-        params={"symbol": item["pair"], "interval": tf, "limit": candle_limit(tf)},
+        params={"symbol": item["pair"], "interval": tf, "limit": limit or candle_limit(tf)},
         timeout=5,
     )
     r.raise_for_status()
     raw = r.json()
-    if not isinstance(raw, list) or len(raw) <= RSI_PERIOD + 1:
+    if not isinstance(raw, list) or (limit is None and len(raw) <= RSI_PERIOD + 1):
         raise ValueError("Insufficient Binance candles")
     return [
         {"t": int(k[0]), "o": float(k[1]), "h": float(k[2]), "l": float(k[3]), "c": float(k[4]), "v": float(k[5])}
@@ -372,9 +421,11 @@ def fetch_binance(item: dict, tf: str, is_futures: bool = False):
     ]
 
 
-def fetch_hyperliquid(item: dict, tf: str):
+def fetch_hyperliquid(item: dict, tf: str, limit: int | None = None):
+    tf_ms = TF_MS.get(tf, 86400 * 1000)
+    cnt = limit or candle_limit(tf)
     end_ms = int(time.time() * 1000)
-    start_ms = end_ms - TF_MS[tf] * candle_limit(tf)
+    start_ms = end_ms - tf_ms * cnt
     r = SESSION.post(
         "https://api.hyperliquid.xyz/info",
         json={
@@ -385,7 +436,7 @@ def fetch_hyperliquid(item: dict, tf: str):
     )
     r.raise_for_status()
     raw = r.json()
-    if not isinstance(raw, list) or len(raw) <= RSI_PERIOD + 1:
+    if not isinstance(raw, list) or (limit is None and len(raw) <= RSI_PERIOD + 1):
         raise ValueError("Insufficient Hyperliquid candles")
     return [
         {"t": int(k["t"]), "o": float(k["o"]), "h": float(k["h"]), "l": float(k["l"]), "c": float(k["c"]), "v": float(k["v"])}
@@ -393,15 +444,16 @@ def fetch_hyperliquid(item: dict, tf: str):
     ]
 
 
-def fetch_okx(item: dict, tf: str):
+def fetch_okx(item: dict, tf: str, limit: int | None = None):
+    bar = OKX_BAR.get(tf, "1D")
     r = SESSION.get(
         "https://www.okx.com/api/v5/market/candles",
-        params={"instId": item["okx"], "bar": OKX_BAR[tf], "limit": candle_limit(tf)},
+        params={"instId": item["okx"], "bar": bar, "limit": limit or candle_limit(tf)},
         timeout=5,
     )
     r.raise_for_status()
     data = r.json().get("data", [])
-    if not isinstance(data, list) or len(data) <= RSI_PERIOD + 1:
+    if not isinstance(data, list) or (limit is None and len(data) <= RSI_PERIOD + 1):
         raise ValueError("Insufficient OKX candles")
     data.reverse()
     return [
@@ -412,8 +464,8 @@ def fetch_okx(item: dict, tf: str):
 
 PROVIDERS = [
     ("Binance Vision",  lambda item, tf: fetch_binance(item, tf, is_futures=False)),
-    ("Hyperliquid",     fetch_hyperliquid),
-    ("OKX Perps",       fetch_okx),
+    ("Hyperliquid",     lambda item, tf: fetch_hyperliquid(item, tf)),
+    ("OKX Perps",       lambda item, tf: fetch_okx(item, tf)),
     ("Binance Futures", lambda item, tf: fetch_binance(item, tf, is_futures=True)),
 ]
 
@@ -426,6 +478,29 @@ def fetch_candles_with_failover(item: dict, tf: str):
         except Exception as exc:
             last_err = f"{name}: {exc}"
     raise RuntimeError(f"All providers failed for {item['pair']} ({last_err})")
+
+
+def fetch_daily_pivots_with_failover(item: dict) -> dict | None:
+    daily_providers = [
+        lambda it: fetch_binance(it, "1d", is_futures=False, limit=3),
+        lambda it: fetch_hyperliquid(it, "1d", limit=3),
+        lambda it: fetch_okx(it, "1D", limit=3),
+        lambda it: fetch_binance(it, "1d", is_futures=True, limit=3),
+    ]
+    for fn in daily_providers:
+        try:
+            candles = fn(item)
+            if len(candles) >= 2:
+                prev_day = candles[-2]
+                piv = compute_traditional_pivots(prev_day["h"], prev_day["l"], prev_day["c"])
+                if piv:
+                    piv["prev_high"] = prev_day["h"]
+                    piv["prev_low"] = prev_day["l"]
+                    piv["prev_close"] = prev_day["c"]
+                    return piv
+        except Exception:
+            continue
+    return None
 
 
 def fetch_live_prices_batch(coins_list: list[dict]) -> tuple[str, dict[str, float]]:
@@ -508,7 +583,7 @@ def fetch_live_prices_batch(coins_list: list[dict]) -> tuple[str, dict[str, floa
 # =============================================================================
 # 5. STRICT SIGNAL ENGINE & DUAL TELEGRAM SENDER
 # =============================================================================
-def evaluate_signal(price: float, rsi: float, vwap: float, funding, cfg: dict) -> str:
+def evaluate_signal(price: float, rsi: float, vwap: float, funding, pivots: dict | None, cfg: dict) -> str:
     if rsi is None or price is None:
         return "WAIT"
     above_vwap = (not cfg["vwap_filter"]) or (vwap is not None and price >= vwap)
@@ -517,9 +592,19 @@ def evaluate_signal(price: float, rsi: float, vwap: float, funding, cfg: dict) -
     long_funding_ok = (not cfg["funding_filter"]) or (funding is None) or (funding <= 0.0001)
     short_funding_ok = (not cfg["funding_filter"]) or (funding is None) or (funding >= 0.0)
 
-    if rsi < cfg["long_th"] and above_vwap and long_funding_ok:
+    pivot_long_ok = True
+    pivot_short_ok = True
+    if cfg.get("pivot_filter") and pivots:
+        p, r1, s1 = pivots["p"], pivots["r1"], pivots["s1"]
+        near_s1 = abs(price - s1) / max(s1, 1e-9) <= 0.004
+        near_p = abs(price - p) / max(p, 1e-9) <= 0.003
+        near_r1 = abs(price - r1) / max(r1, 1e-9) <= 0.004
+        pivot_long_ok = (price >= p) or near_s1 or near_p
+        pivot_short_ok = (price <= p) or near_r1 or near_p
+
+    if rsi < cfg["long_th"] and above_vwap and long_funding_ok and pivot_long_ok:
         return "LONG"
-    if rsi > cfg["short_th"] and below_vwap and short_funding_ok:
+    if rsi > cfg["short_th"] and below_vwap and short_funding_ok and pivot_short_ok:
         return "SHORT"
     return "WAIT"
 
@@ -605,7 +690,7 @@ def send_telegram(html_text: str, token: str = None, chat_id: str = None):
     return False, " | ".join(errors)
 
 
-def format_signal_msg(item: dict, side: str, price: float, rsi: float, vwap: float, vwap_diff: float, ema9: float, ema21: float, scalp_lbl: str, funding, source: str, cfg: dict) -> str:
+def format_signal_msg(item: dict, side: str, price: float, rsi: float, vwap: float, vwap_diff: float, ema9: float, ema21: float, scalp_lbl: str, funding, pivots: dict | None, source: str, cfg: dict) -> str:
     is_long = "LONG" in side
     icon = "🟢" if is_long else "🔴"
     tp = price * 1.0628 if is_long else price * 0.9372
@@ -619,7 +704,17 @@ def format_signal_msg(item: dict, side: str, price: float, rsi: float, vwap: flo
         active_filters.append("VWAP")
     if cfg["funding_filter"]:
         active_filters.append("Funding")
+    if cfg.get("pivot_filter"):
+        active_filters.append("Pivot")
     filter_tag = f" [{'+'.join(active_filters)} ON]" if active_filters else ""
+
+    pivot_line = ""
+    if pivots:
+        zone = classify_pivot_zone(price, pivots)
+        pivot_line = (
+            f"📍 <b>Floor Pivots ({zone}):</b> P ${fmt_price(pivots['p'])} | "
+            f"R1 ${fmt_price(pivots['r1'])} | S1 ${fmt_price(pivots['s1'])}\n"
+        )
 
     return (
         f"{icon} <b>{side}: {item['pair']}</b> ({cfg['timeframe'].upper()}){filter_tag}\n"
@@ -628,6 +723,7 @@ def format_signal_msg(item: dict, side: str, price: float, rsi: float, vwap: flo
         f"📊 <b>RSI (14):</b> {rsi:.2f}\n"
         f"💵 <b>Mark Price:</b> ${fmt_price(price)}\n"
         f"📈 <b>Daily VWAP:</b> ${fmt_price(vwap)} ({vwap_pos} {fmt_pct(vwap_diff)})\n"
+        f"{pivot_line}"
         f"〰️ <b>9 / 21 EMA:</b> ${fmt_price(ema9)} / ${fmt_price(ema21)}\n"
         f"💰 <b>8h Funding:</b> {fmt_funding(funding)}\n"
         f"🎯 <b>Target (±6.28%):</b> ${fmt_price(tp)}\n"
@@ -662,6 +758,8 @@ def seed_initial_snapshot(coins_list: list[dict] | None = None):
             "changePct": 0.0,
             "vwap": px,
             "vwapDiffPct": 0.0,
+            "pivots": None,
+            "pivotZone": "N/A",
             "ema9": px,
             "ema21": px,
             "emaTrend": "NEUTRAL",
@@ -691,6 +789,7 @@ def sync_all_candle_histories(tf: str, coin_cache: dict, coins_list: list[dict])
 
     def load_one(item):
         source, candles = fetch_candles_with_failover(item, tf)
+        pivots = fetch_daily_pivots_with_failover(item)
         closed = candles[:-1]
         cur = candles[-1]
         closed_closes = [k["c"] for k in closed]
@@ -715,6 +814,7 @@ def sync_all_candle_histories(tf: str, coin_cache: dict, coins_list: list[dict])
             "base_ema9": last_ema9,
             "base_ema21": last_ema21,
             "candle_conf": candle_conf,
+            "pivots": pivots,
             "vwap_day_start": day_start,
             "vwap_base_pv": vwap_base_pv,
             "vwap_base_vol": vwap_base_vol,
@@ -795,6 +895,8 @@ def scanner_worker():
                     "changePct": 0.0,
                     "vwap": None,
                     "vwapDiffPct": 0.0,
+                    "pivots": None,
+                    "pivotZone": "N/A",
                     "ema9": None,
                     "ema21": None,
                     "emaTrend": "NEUTRAL",
@@ -817,12 +919,14 @@ def scanner_worker():
             change_pct = ((price - prev_close) / prev_close) * 100.0 if prev_close else 0.0
             rsi = compute_live_rsi(c["base_gain"], c["base_loss"], prev_close, price, RSI_PERIOD)
             vwap, vwap_diff = compute_live_vwap(c, price)
+            pivots = c.get("pivots")
+            pivot_zone = classify_pivot_zone(price, pivots)
             ema9 = compute_live_ema(c.get("base_ema9"), price, 9)
             ema21 = compute_live_ema(c.get("base_ema21"), price, 21)
             candle_conf = c.get("candle_conf") or {}
             funding = c.get("funding")
 
-            sig = evaluate_signal(price, rsi, vwap, funding, cfg)
+            sig = evaluate_signal(price, rsi, vwap, funding, pivots, cfg)
             scalp = evaluate_scalp_setup(price, rsi, vwap, ema9, ema21, candle_conf, cfg)
             feed_name = batch_feed or c.get("source", "Live")
 
@@ -836,6 +940,8 @@ def scanner_worker():
                 "changePct": change_pct,
                 "vwap": vwap,
                 "vwapDiffPct": vwap_diff,
+                "pivots": pivots,
+                "pivotZone": pivot_zone,
                 "ema9": ema9,
                 "ema21": ema21,
                 "emaTrend": scalp["trend"],
@@ -860,7 +966,7 @@ def scanner_worker():
                 if now_ts - last_sent.get(key, 0) >= cooldown_sec:
                     msg = format_signal_msg(
                         item, alert_side, price, rsi, vwap, vwap_diff,
-                        ema9, ema21, scalp["label"], funding, feed_name, cfg
+                        ema9, ema21, scalp["label"], funding, pivots, feed_name, cfg
                     )
                     ok, _ = send_telegram(msg)
                     if ok:
@@ -875,6 +981,7 @@ def scanner_worker():
                                 "price": price,
                                 "rsi": rsi,
                                 "vwap": vwap,
+                                "pivots": pivots,
                                 "ema9": ema9,
                                 "ema21": ema21,
                                 "funding": funding,
@@ -902,14 +1009,14 @@ def scanner_worker():
 
 
 # =============================================================================
-# 7. EMBEDDED HTML DASHBOARD (3 DEFAULT COINS + CUSTOM SEARCH & TYPE)
+# 7. EMBEDDED HTML DASHBOARD (3 DEFAULT COINS + PIVOTS + CUSTOM SEARCH & TYPE)
 # =============================================================================
 DASHBOARD_HTML = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Strict 15m VWAP + 9/21 EMA + 14-RSI Terminal — J.A.R.V.I.S.</title>
+  <title>Strict 15m VWAP + Pivots + 9/21 EMA + 14-RSI Terminal — J.A.R.V.I.S.</title>
   <style>
     :root {
       --bg-main: #020712; --border: rgba(56, 189, 248, 0.24); --border-light: rgba(103, 232, 249, 0.38);
@@ -928,19 +1035,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       background-color: transparent;
       color: var(--text-main); font-family: var(--font-sans); font-size: 14px; line-height: 1.45; min-height: 100vh;
     }
-    #waveBgCanvas {
-      position: fixed;
-      inset: 0;
-      width: 100vw;
-      height: 100vh;
-      z-index: 0;
-      pointer-events: none;
-    }
-    .header, .main, .toast-wrap {
-      position: relative;
-      z-index: 2;
-      background: transparent;
-    }
+    #waveBgCanvas { position: fixed; inset: 0; width: 100vw; height: 100vh; z-index: 0; pointer-events: none; }
+    .header, .main, .toast-wrap { position: relative; z-index: 2; background: transparent; }
     .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; text-shadow: 0 1px 6px rgba(0, 0, 0, 0.85); }
     .text-green { color: var(--green); } .text-red { color: var(--red); } .text-amber { color: var(--amber); }
     .text-cyan { color: var(--cyan-light); } .text-purple { color: var(--purple-light); } .text-muted { color: var(--text-muted); } .text-dim { color: var(--text-dim); }
@@ -949,7 +1045,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     .pulse-dot { animation: pulseDot 1.4s infinite ease-in-out; }
     .header { position: sticky; top: 0; z-index: 40; background: rgba(4, 12, 24, 0.35); border-bottom: 1px solid var(--border); backdrop-filter: blur(4px); }
     .card, .kpi-card, .control-group, .live-bar { background: rgba(6, 15, 30, 0.14); border-color: var(--border); }
-    .container { max-width: 1780px; margin: 0 auto; padding: 0 16px; }
+    .container { max-width: 1860px; margin: 0 auto; padding: 0 16px; }
     .header-inner { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 0; }
     .brand { display: flex; align-items: center; gap: 10px; }
     .brand-icon { width: 38px; height: 38px; border-radius: 10px; display: flex; align-items: center; justify-content: center; background: rgba(6, 182, 212, 0.18); border: 1px solid #67e8f9; font-weight: 800; color: #67e8f9; }
@@ -965,45 +1061,10 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     .control-group { display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--border); border-radius: 8px; padding: 4px 8px; font-size: 12px; }
     input[type="number"] { background: rgba(4, 12, 24, 0.38); color: var(--text-main); border: 1px solid var(--border-light); border-radius: 6px; padding: 3px 4px; width: 54px; text-align: center; font-weight: 700; }
     .coin-search-wrap { position: relative; display: inline-flex; align-items: center; gap: 6px; }
-    .coin-search-input {
-      background: rgba(4, 12, 24, 0.55);
-      color: var(--text-main);
-      border: 1px solid var(--cyan-border);
-      border-radius: 6px;
-      padding: 4px 8px;
-      width: 175px;
-      font-size: 12px;
-      font-weight: 600;
-      outline: none;
-    }
-    .coin-search-input::placeholder { color: var(--text-dim); font-weight: 400; }
-    .coin-search-input:focus { border-color: var(--cyan-light); box-shadow: 0 0 0 2px rgba(6, 182, 212, 0.2); }
-    .coin-suggestions {
-      display: none;
-      position: absolute;
-      top: calc(100% + 6px);
-      left: 0;
-      min-width: 245px;
-      max-height: 240px;
-      overflow-y: auto;
-      z-index: 80;
-      background: rgba(4, 14, 28, 0.96);
-      border: 1px solid var(--border-light);
-      border-radius: 8px;
-      box-shadow: 0 12px 28px rgba(0, 0, 0, 0.75);
-      backdrop-filter: blur(8px);
-    }
+    .coin-search-input { background: rgba(4, 12, 24, 0.55); color: var(--text-main); border: 1px solid var(--cyan-border); border-radius: 6px; padding: 4px 8px; width: 175px; font-size: 12px; font-weight: 600; outline: none; }
+    .coin-suggestions { display: none; position: absolute; top: calc(100% + 6px); left: 0; min-width: 245px; max-height: 240px; overflow-y: auto; z-index: 80; background: rgba(4, 14, 28, 0.96); border: 1px solid var(--border-light); border-radius: 8px; }
     .coin-suggestions.open { display: block; }
-    .coin-sugg-item {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      padding: 7px 10px;
-      font-size: 12px;
-      cursor: pointer;
-      border-bottom: 1px solid rgba(56, 189, 248, 0.12);
-    }
-    .coin-sugg-item:last-child { border-bottom: none; }
+    .coin-sugg-item { display: flex; align-items: center; justify-content: space-between; padding: 7px 10px; font-size: 12px; cursor: pointer; border-bottom: 1px solid rgba(56, 189, 248, 0.12); }
     .coin-sugg-item:hover { background: rgba(6, 182, 212, 0.18); }
     .btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; padding: 6px 12px; border-radius: 8px; font-size: 12px; font-weight: 600; cursor: pointer; border: 1px solid var(--border-light); background: rgba(6, 15, 30, 0.25); color: var(--text-main); text-decoration: none; }
     .btn-add-coin { padding: 4px 10px; font-size: 11px; background: rgba(6, 182, 212, 0.2); color: var(--cyan-light); border-color: var(--cyan-border); border-radius: 6px; }
@@ -1012,6 +1073,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     .btn-tf.active { background: rgba(16, 185, 129, 0.18); color: #34d399; border-color: var(--green-border); }
     .btn-vwap.active { background: rgba(245, 158, 11, 0.16); color: #fcd34d; border-color: var(--amber-border); }
     .btn-funding.active { background: rgba(168, 85, 247, 0.16); color: var(--purple-light); border-color: var(--purple-border); }
+    .btn-pivot.active { background: rgba(56, 189, 248, 0.22); color: #7dd3fc; border-color: rgba(125, 211, 252, 0.55); }
     .btn-scalp.active { background: rgba(16, 185, 129, 0.16); color: #6ee7b7; border-color: var(--green-border); }
     .btn-voice.active { background: rgba(6, 182, 212, 0.16); color: var(--cyan-light); border-color: var(--cyan-border); }
     .btn-wave { background: rgba(56, 189, 248, 0.14); color: #bae6fd; border-color: rgba(125, 211, 252, 0.45); }
@@ -1024,22 +1086,15 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     @media (max-width: 1320px) { .kpi-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
     @media (max-width: 680px) { .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
     .kpi-card { border: 1px solid var(--border); border-radius: var(--radius); padding: 13px 14px; display: flex; flex-direction: column; justify-content: space-between; }
-    .kpi-top { display: flex; align-items: center; justify-content: space-between; font-size: 11px; font-weight: 600; text-transform: uppercase; color: var(--text-muted); text-shadow: 0 1px 6px rgba(0, 0, 0, 0.85); }
+    .kpi-top { display: flex; align-items: center; justify-content: space-between; font-size: 11px; font-weight: 600; text-transform: uppercase; color: var(--text-muted); }
     .kpi-val { font-size: 20px; font-weight: 700; margin-top: 6px; display: flex; align-items: baseline; justify-content: space-between; }
-    .kpi-sub { font-size: 11px; color: var(--text-muted); margin-top: 4px; text-shadow: 0 1px 6px rgba(0, 0, 0, 0.85); }
+    .kpi-sub { font-size: 11px; color: var(--text-muted); margin-top: 4px; }
     .card { border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; }
     .table-wrap { overflow-x: auto; width: 100%; background: transparent; }
     table { width: 100%; border-collapse: collapse; white-space: nowrap; font-size: 13px; background: transparent; }
-    thead, thead tr, thead th {
-      background: transparent !important;
-      border-bottom: 1px solid rgba(103, 232, 249, 0.28);
-      color: #a5f3fc;
-      text-shadow: 0 1px 8px rgba(0, 0, 0, 0.95);
-    }
+    thead, thead tr, thead th { background: transparent !important; border-bottom: 1px solid rgba(103, 232, 249, 0.28); color: #a5f3fc; }
     thead th { padding: 11px 12px; font-size: 11px; font-weight: 700; text-transform: uppercase; }
-    tbody, tbody tr, tbody td {
-      background: transparent !important;
-    }
+    tbody, tbody tr, tbody td { background: transparent !important; }
     tbody tr { border-bottom: 1px solid rgba(103, 232, 249, 0.14); }
     tbody td { padding: 10px 12px; vertical-align: middle; text-shadow: 0 1px 7px rgba(0, 0, 0, 0.9); }
     .badge { display: inline-block; padding: 3px 8px; border-radius: 6px; font-size: 11px; font-weight: 700; border: 1px solid transparent; background: transparent; }
@@ -1061,11 +1116,11 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           <div class="brand-icon mono">J.A</div>
           <div>
             <div class="brand-title">
-              <span>Strict 15m VWAP + 9/21 EMA + 14-RSI Terminal</span>
+              <span>Strict 15m VWAP + Pivots + 9/21 EMA + 14-RSI Terminal</span>
               <span id="headerTfBadge" class="pill pill-tf mono">15M</span>
               <span id="headerCoinCountBadge" class="pill pill-cloud mono">3 COINS • CUSTOM SEARCH</span>
             </div>
-            <div class="brand-sub">Session VWAP (UTC) + 9/21 EMA (±0.15%) + Closed Candle Wick/Close + Wilder's 14-RSI + AI Voice Alerts</div>
+            <div class="brand-sub">Session VWAP (UTC) + Traditional Daily Pivots + 9/21 EMA (±0.15%) + Wilder's 14-RSI + AI Voice Alerts</div>
           </div>
         </div>
         <div class="live-bar">
@@ -1095,6 +1150,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         <div class="control-group"><label for="pullbackInput" class="text-cyan">Pullback ± %</label><input id="pullbackInput" type="number" step="0.05" min="0.05" max="2.0" value="0.15" class="mono text-cyan" /></div>
         <button id="vwapFilterToggleBtn" type="button" class="btn btn-vwap active"><span id="vwapFilterLabel">⚡ VWAP Filter: ON</span></button>
         <button id="fundingFilterToggleBtn" type="button" class="btn btn-funding active"><span id="fundingFilterLabel">💰 Funding Filter: ON</span></button>
+        <button id="pivotFilterToggleBtn" type="button" class="btn btn-pivot"><span id="pivotFilterLabel">📍 Pivot Filter: OFF</span></button>
         <button id="scalpAlertToggleBtn" type="button" class="btn btn-scalp active"><span id="scalpAlertLabel">🎯 Strict TG: ON</span></button>
         <button id="waveDensityBtn" type="button" class="btn btn-wave"><span id="waveDensityLabel">🌊 Density: HIGH</span></button>
         <button id="ribbonLightBtn" type="button" class="btn btn-light"><span id="ribbonLightLabel">💡 Ribbon Light: HIGH</span></button>
@@ -1112,7 +1168,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       <div class="kpi-card"><div class="kpi-top"><span>Most Oversold</span><span class="text-green mono">Lowest RSI</span></div><div class="kpi-val"><span id="kpiOversoldCoin" style="font-size: 16px;">--</span><span id="kpiOversoldRsi" class="mono text-green">--</span></div><div id="kpiOversoldPrice" class="kpi-sub mono">Mark: --</div></div>
       <div class="kpi-card"><div class="kpi-top"><span>Most Overbought</span><span class="text-red mono">Highest RSI</span></div><div class="kpi-val"><span id="kpiOverboughtCoin" style="font-size: 16px;">--</span><span id="kpiOverboughtRsi" class="mono text-red">--</span></div><div id="kpiOverboughtPrice" class="kpi-sub mono">Mark: --</div></div>
     </section>
-    <div class="card"><div class="table-wrap"><table><thead><tr><th>Rank</th><th>Pair</th><th class="text-right">Mark Price</th><th class="text-right">Session VWAP (UTC)</th><th class="text-right">9 / 21 EMA</th><th class="text-right">14-RSI</th><th class="text-center">Strict Scalp Setup</th><th class="text-center">Candle Check</th><th class="text-center">RSI Signal</th><th class="text-right">Target ±6.28%</th><th class="text-right">Hard SL ±2.0%</th><th class="text-center">Trade Log</th></tr></thead><tbody id="screenerTbody"><tr><td colspan="12" style="padding:28px;text-align:center;">Connecting to live feed...</td></tr></tbody></table></div></div>
+    <div class="card"><div class="table-wrap"><table><thead><tr><th>Rank</th><th>Pair</th><th class="text-right">Mark Price</th><th class="text-right">Session VWAP (UTC)</th><th class="text-right">Pivot (P / R1 / S1)</th><th class="text-right">9 / 21 EMA</th><th class="text-right">14-RSI</th><th class="text-center">Strict Scalp Setup</th><th class="text-center">Candle Check</th><th class="text-center">RSI Signal</th><th class="text-right">Target ±6.28%</th><th class="text-right">Hard SL ±2.0%</th><th class="text-center">Trade Log</th></tr></thead><tbody id="screenerTbody"><tr><td colspan="13" style="padding:28px;text-align:center;">Connecting to live feed...</td></tr></tbody></table></div></div>
   </main>
   <div id="toastWrap" class="toast-wrap"></div>
   <script>
@@ -1134,7 +1190,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const DEFAULT_SYMS = new Set(['BTC', 'ETH', 'SOL']);
       const WAVE_MODES = ['HIGH', 'MED', 'LOW'];
       const LIGHT_MODES = ['HIGH', 'MED', 'LOW'];
-      let cfg = { timeframe: '15m', long_th: 35, short_th: 70, pullback_pct: 0.15, vwap_filter: true, funding_filter: true, scalp_alerts: true };
+      let cfg = { timeframe: '15m', long_th: 35, short_th: 70, pullback_pct: 0.15, vwap_filter: true, funding_filter: true, pivot_filter: false, scalp_alerts: true };
       let coins = [];
       let activeCoinSymbols = ['BTC', 'ETH', 'SOL'];
       let voiceEnabled = true;
@@ -1155,9 +1211,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           const voices = window.speechSynthesis.getVoices() || [];
           const preferred = voices.find(v => /en-IN|hi-IN|en-GB|Google/i.test(v.lang + ' ' + v.name));
           if (preferred) utter.voice = preferred;
-          utter.rate = 1.02;
-          utter.pitch = 1.05;
-          utter.volume = 1.0;
+          utter.rate = 1.02; utter.pitch = 1.05; utter.volume = 1.0;
           window.speechSynthesis.speak(utter);
         } catch {}
       }
@@ -1183,95 +1237,41 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       function renderSuggestions(query) {
         const q = String(query || '').trim().toUpperCase().replace(/USDT$|-USDT-SWAP$|\/USDT$/i, '');
         const activeSet = new Set(activeCoinSymbols);
-        const matches = COIN_CATALOG.filter(item => {
-          if (!q) return !activeSet.has(item.coin);
-          return (item.coin.includes(q) || item.name.toUpperCase().includes(q));
-        }).slice(0, 8);
-
+        const matches = COIN_CATALOG.filter(item => !q ? !activeSet.has(item.coin) : (item.coin.includes(q) || item.name.toUpperCase().includes(q))).slice(0, 8);
         let html = '';
         if (q && !COIN_CATALOG.some(x => x.coin === q)) {
           const already = activeSet.has(q);
-          html += `<div class="coin-sugg-item" data-pick-coin="${q}">
-            <span><strong class="mono text-cyan">${q}USDT</strong> <span class="text-muted">Custom Ticker</span></span>
-            <span class="mono ${already ? 'text-dim' : 'text-green'}">${already ? 'ACTIVE' : '+ ADD'}</span>
-          </div>`;
+          html += `<div class="coin-sugg-item" data-pick-coin="${q}"><span><strong class="mono text-cyan">${q}USDT</strong> <span class="text-muted">Custom Ticker</span></span><span class="mono ${already ? 'text-dim' : 'text-green'}">${already ? 'ACTIVE' : '+ ADD'}</span></div>`;
         }
         html += matches.map(item => {
           const already = activeSet.has(item.coin);
-          return `<div class="coin-sugg-item" data-pick-coin="${item.coin}" data-pick-name="${item.name}">
-            <span><strong class="mono">${item.coin}USDT</strong> <span class="text-muted">${item.name}</span></span>
-            <span class="mono ${already ? 'text-dim' : 'text-cyan'}">${already ? 'ACTIVE' : '+ ADD'}</span>
-          </div>`;
+          return `<div class="coin-sugg-item" data-pick-coin="${item.coin}" data-pick-name="${item.name}"><span><strong class="mono">${item.coin}USDT</strong> <span class="text-muted">${item.name}</span></span><span class="mono ${already ? 'text-dim' : 'text-cyan'}">${already ? 'ACTIVE' : '+ ADD'}</span></div>`;
         }).join('');
-
-        if (!html) {
-          html = `<div class="coin-sugg-item"><span class="text-muted">Type any coin symbol and press Enter</span></div>`;
-        }
-        suggBox.innerHTML = html;
+        suggBox.innerHTML = html || `<div class="coin-sugg-item"><span class="text-muted">Type any coin symbol and press Enter</span></div>`;
         suggBox.classList.add('open');
       }
 
       async function addCustomCoin(rawVal, customName = '') {
         const cleaned = String(rawVal || '').trim().toUpperCase().replace(/[^A-Z0-9\-/]/g, '');
-        if (!cleaned) {
-          toast('Type a coin symbol first (e.g. XRP or DOGE)');
-          return;
-        }
-        try {
-          const r = await fetch('/api/coins', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ action: 'add', symbol: cleaned, name: customName })
-          });
-          const d = await r.json();
-          if (d.ok) {
-            searchInput.value = '';
-            suggBox.classList.remove('open');
-            toast(`Added ${d.added?.pair || cleaned} — syncing live data`);
-            await poll();
-          } else {
-            toast(d.error || 'Could not add coin');
-          }
-        } catch {
-          toast('Network error adding coin');
-        }
+        if (!cleaned) return toast('Type a coin symbol first (e.g. XRP or DOGE)');
+        const r = await fetch('/api/coins', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'add', symbol: cleaned, name: customName }) });
+        const d = await r.json();
+        if (d.ok) { searchInput.value = ''; suggBox.classList.remove('open'); toast(`Added ${d.added?.pair || cleaned}`); await poll(); }
+        else toast(d.error || 'Could not add coin');
       }
 
       async function removeCustomCoin(sym) {
-        try {
-          const r = await fetch('/api/coins', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ action: 'remove', symbol: sym })
-          });
-          const d = await r.json();
-          if (d.ok) {
-            toast(`Removed ${sym}USDT`);
-            await poll();
-          } else {
-            toast(d.error || 'Cannot remove coin');
-          }
-        } catch {}
+        const r = await fetch('/api/coins', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'remove', symbol: sym }) });
+        const d = await r.json();
+        if (d.ok) { toast(`Removed ${sym}USDT`); await poll(); }
       }
 
       searchInput.addEventListener('focus', () => renderSuggestions(searchInput.value));
       searchInput.addEventListener('input', () => renderSuggestions(searchInput.value));
-      searchInput.addEventListener('keydown', e => {
-        if (e.key === 'Enter') {
-          e.preventDefault();
-          addCustomCoin(searchInput.value);
-        } else if (e.key === 'Escape') {
-          suggBox.classList.remove('open');
-        }
-      });
+      searchInput.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); addCustomCoin(searchInput.value); } else if (e.key === 'Escape') suggBox.classList.remove('open'); });
       document.getElementById('addCoinBtn').addEventListener('click', () => addCustomCoin(searchInput.value));
-      suggBox.addEventListener('click', e => {
-        const row = e.target.closest('[data-pick-coin]');
-        if (row) addCustomCoin(row.dataset.pickCoin, row.dataset.pickName || '');
-      });
-      document.addEventListener('click', e => {
-        if (!e.target.closest('.coin-search-wrap')) suggBox.classList.remove('open');
-      });
+      suggBox.addEventListener('click', e => { const row = e.target.closest('[data-pick-coin]'); if (row) addCustomCoin(row.dataset.pickCoin, row.dataset.pickName || ''); });
+      document.addEventListener('click', e => { if (!e.target.closest('.coin-search-wrap')) suggBox.classList.remove('open'); });
 
       async function poll() {
         try {
@@ -1296,12 +1296,13 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             document.getElementById('headerTfBadge').textContent = cfg.timeframe.toUpperCase();
             document.getElementById('kpiTfTag').textContent = cfg.timeframe;
             document.getElementById('kpiPbTag').textContent = `±${pb.toFixed(2)}%`;
-            if (document.activeElement !== document.getElementById('pullbackInput')) {
-              document.getElementById('pullbackInput').value = pb.toFixed(2);
-            }
+            if (document.activeElement !== document.getElementById('pullbackInput')) document.getElementById('pullbackInput').value = pb.toFixed(2);
             document.querySelectorAll('.btn-tf').forEach(b => b.classList.toggle('active', b.dataset.tf === cfg.timeframe));
             document.getElementById('vwapFilterLabel').textContent = `⚡ VWAP Filter: ${cfg.vwap_filter ? 'ON' : 'OFF'}`;
             document.getElementById('fundingFilterLabel').textContent = `💰 Funding Filter: ${cfg.funding_filter ? 'ON' : 'OFF'}`;
+            const pivotBtn = document.getElementById('pivotFilterToggleBtn');
+            pivotBtn.classList.toggle('active', !!cfg.pivot_filter);
+            document.getElementById('pivotFilterLabel').textContent = `📍 Pivot Filter: ${cfg.pivot_filter ? 'ON' : 'OFF'}`;
             document.getElementById('scalpAlertLabel').textContent = `🎯 Strict TG: ${cfg.scalp_alerts ? 'ON' : 'OFF'}`;
           }
           if (Array.isArray(d.alert_history) && d.alert_history.length > 0) {
@@ -1312,8 +1313,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
               announcedAlertKeys.add(alertKey);
               if (!isFirstLoad) {
                 const cleanPair = String(latest.pair || '').replace('USDT', '');
-                const spoken = `Alert! ${latest.side} on ${cleanPair} at price ${fmtP(latest.price)}, RSI ${Number(latest.rsi || 0).toFixed(1)}`;
-                toast(`🔔 ${latest.side}: ${latest.pair} ($${fmtP(latest.price)})`, spoken);
+                toast(`🔔 ${latest.side}: ${latest.pair} ($${fmtP(latest.price)})`, `Alert! ${latest.side} on ${cleanPair} at price ${fmtP(latest.price)}`);
               }
             }
           }
@@ -1322,9 +1322,6 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             const valid = coins.filter(c => c.rsi != null);
             const scalpHits = valid.filter(c => c.scalpCode === 'SCALP_LONG' || c.scalpCode === 'SCALP_SHORT');
             document.getElementById('kpiScalpCount').textContent = scalpHits.length;
-            document.getElementById('kpiScalpSub').textContent = scalpHits.length
-              ? scalpHits.map(x => `${x.coin} (${x.scalpCode === 'SCALP_LONG' ? 'LONG' : 'SHORT'})`).join(', ')
-              : `RSI 48–62 L / 38–52 S (±${Number(cfg.pullback_pct ?? 0.15).toFixed(2)}%)`;
             document.getElementById('kpiLongCount').textContent = valid.filter(c => c.signal === 'LONG').length;
             document.getElementById('kpiShortCount').textContent = valid.filter(c => c.signal === 'SHORT').length;
             if (valid.length) {
@@ -1338,35 +1335,26 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
               document.getElementById('kpiOverboughtPrice').textContent = 'Mark: $' + fmtP(h.price);
             }
             const priority = { SCALP_LONG: 0, SCALP_SHORT: 0, LONG: 1, SHORT: 1, WATCH_LONG: 2, WATCH_SHORT: 2, BULL_TREND: 3, BEAR_TREND: 3, CHOP: 4, WAIT: 5 };
-            const sorted = coins.slice().sort((a, b) => {
-              const pa = priority[a.scalpCode] ?? 5;
-              const pb = priority[b.scalpCode] ?? 5;
-              if (pa !== pb) return pa - pb;
-              return (a.rsi ?? 999) - (b.rsi ?? 999);
-            });
+            const sorted = coins.slice().sort((a, b) => (priority[a.scalpCode] ?? 5) - (priority[b.scalpCode] ?? 5) || ((a.rsi ?? 999) - (b.rsi ?? 999)));
             document.getElementById('screenerTbody').innerHTML = sorted.map(c => {
               const isShort = c.signal === 'SHORT' || c.scalpCode === 'SCALP_SHORT';
               const tp = c.price ? (isShort ? c.price * 0.9372 : c.price * 1.0628) : null;
               const sl = c.price ? (isShort ? c.price * 1.02 : c.price * 0.98) : null;
               const cls = c.signal === 'LONG' ? 'badge-long' : c.signal === 'SHORT' ? 'badge-short' : 'badge-wait';
-              const scalpCls = c.scalpCode === 'SCALP_LONG' ? 'badge-long'
-                : c.scalpCode === 'SCALP_SHORT' ? 'badge-short'
-                : (c.scalpCode === 'WATCH_LONG' || c.scalpCode === 'WATCH_SHORT') ? 'badge-wait'
-                : (c.scalpCode === 'BULL_TREND' || c.scalpCode === 'BEAR_TREND') ? 'badge-cyan'
-                : 'badge-neutral';
+              const scalpCls = c.scalpCode === 'SCALP_LONG' ? 'badge-long' : c.scalpCode === 'SCALP_SHORT' ? 'badge-short' : (c.scalpCode === 'WATCH_LONG' || c.scalpCode === 'WATCH_SHORT') ? 'badge-wait' : (c.scalpCode === 'BULL_TREND' || c.scalpCode === 'BEAR_TREND') ? 'badge-cyan' : 'badge-neutral';
               const emaBull = c.ema9 != null && c.ema21 != null && c.ema9 >= c.ema21;
-              const canDelete = !DEFAULT_SYMS.has(c.coin) && coins.length > 1;
-              const delBtn = canDelete ? `<button type="button" class="btn btn-del-coin" data-del-c="${c.coin}" title="Remove coin">×</button>` : '';
+              const piv = c.pivots;
+              const pivHtml = piv
+                ? `<div class="text-cyan">$${fmtP(piv.p)} <span class="badge badge-neutral" style="padding:1px 5px;font-size:10px;">${c.pivotZone || ''}</span></div><div style="font-size:11px;"><span class="text-red">R1 $${fmtP(piv.r1)}</span> <span class="text-dim">/</span> <span class="text-green">S1 $${fmtP(piv.s1)}</span></div>`
+                : `<span class="text-dim">--</span>`;
+              const delBtn = (!DEFAULT_SYMS.has(c.coin) && coins.length > 1) ? `<button type="button" class="btn btn-del-coin" data-del-c="${c.coin}">×</button>` : '';
               return `<tr>
                 <td class="mono text-dim">#${c.sr}</td>
                 <td><strong class="mono">${c.pair}</strong>${delBtn}<div class="text-muted" style="font-size:11px;">${c.name}</div></td>
                 <td class="text-right mono" style="font-weight:700;">$${fmtP(c.price)}</td>
                 <td class="text-right mono ${c.vwapDiffPct >= 0 ? 'text-green' : 'text-red'}">$${fmtP(c.vwap)} (${fmtPct(c.vwapDiffPct)})</td>
-                <td class="text-right mono">
-                  <span class="${emaBull ? 'text-green' : 'text-red'}">$${fmtP(c.ema9)}</span>
-                  <span class="text-dim"> / </span>
-                  <span class="text-amber">$${fmtP(c.ema21)}</span>
-                </td>
+                <td class="text-right mono">${pivHtml}</td>
+                <td class="text-right mono"><span class="${emaBull ? 'text-green' : 'text-red'}">$${fmtP(c.ema9)}</span> <span class="text-dim">/</span> <span class="text-amber">$${fmtP(c.ema21)}</span></td>
                 <td class="text-right mono" style="font-weight:700;">${c.rsi != null ? c.rsi.toFixed(2) : '--'}</td>
                 <td class="text-center"><span class="badge ${scalpCls}">${c.scalpLabel || 'WAIT'}</span></td>
                 <td class="text-center text-muted" style="font-size:11px;">${c.candleNote || '--'}</td>
@@ -1380,37 +1368,29 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         } catch {}
       }
 
-      async function pushCfg(patch) { await fetch('/api/config', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...patch, rescan: true, force_history: true }) }); poll(); }
+      async function pushCfg(patch) {
+        await fetch('/api/config', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...patch, rescan: true, force_history: true }) });
+        poll();
+      }
       document.querySelectorAll('.btn-tf').forEach(b => b.addEventListener('click', () => pushCfg({ timeframe: b.dataset.tf })));
       document.getElementById('longThInput').addEventListener('change', e => pushCfg({ long_th: parseFloat(e.target.value) }));
       document.getElementById('shortThInput').addEventListener('change', e => pushCfg({ short_th: parseFloat(e.target.value) }));
-      document.getElementById('pullbackInput').addEventListener('change', e => {
-        const v = parseFloat(e.target.value);
-        if (!isNaN(v) && v >= 0.05 && v <= 2.0) {
-          pushCfg({ pullback_pct: v });
-          toast(`Pullback zone set to ±${v.toFixed(2)}%`);
-        }
-      });
+      document.getElementById('pullbackInput').addEventListener('change', e => { const v = parseFloat(e.target.value); if (!isNaN(v) && v >= 0.05 && v <= 2.0) pushCfg({ pullback_pct: v }); });
       document.getElementById('vwapFilterToggleBtn').addEventListener('click', () => pushCfg({ vwap_filter: !cfg.vwap_filter }));
       document.getElementById('fundingFilterToggleBtn').addEventListener('click', () => pushCfg({ funding_filter: !cfg.funding_filter }));
+      document.getElementById('pivotFilterToggleBtn').addEventListener('click', () => pushCfg({ pivot_filter: !cfg.pivot_filter }));
       document.getElementById('scalpAlertToggleBtn').addEventListener('click', () => pushCfg({ scalp_alerts: !cfg.scalp_alerts }));
 
       document.getElementById('waveDensityBtn').addEventListener('click', () => {
         userUnlockedAudio = true;
         waveDensityIdx = (waveDensityIdx + 1) % WAVE_MODES.length;
-        const mode = WAVE_MODES[waveDensityIdx];
-        document.getElementById('waveDensityLabel').textContent = `🌊 Density: ${mode}`;
-        toast(`Wave Density: ${mode}`);
+        document.getElementById('waveDensityLabel').textContent = `🌊 Density: ${WAVE_MODES[waveDensityIdx]}`;
       });
-
       document.getElementById('ribbonLightBtn').addEventListener('click', () => {
         userUnlockedAudio = true;
         ribbonLightIdx = (ribbonLightIdx + 1) % LIGHT_MODES.length;
-        const mode = LIGHT_MODES[ribbonLightIdx];
-        document.getElementById('ribbonLightLabel').textContent = `💡 Ribbon Light: ${mode}`;
-        toast(`Ribbon Light: ${mode}`);
+        document.getElementById('ribbonLightLabel').textContent = `💡 Ribbon Light: ${LIGHT_MODES[ribbonLightIdx]}`;
       });
-
       const voiceBtn = document.getElementById('voiceToggleBtn');
       voiceBtn.addEventListener('click', () => {
         userUnlockedAudio = true;
@@ -1419,20 +1399,15 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         document.getElementById('voiceLabel').textContent = `🔊 AI Voice: ${voiceEnabled ? 'ON' : 'OFF'}`;
         if (voiceEnabled) speakAiAlert('AI voice alert system online');
       });
-
       document.getElementById('tgTestBtn').addEventListener('click', async () => {
         userUnlockedAudio = true;
         const r = await fetch('/api/test-tg', { method: 'POST' });
         const d = await r.json();
         toast(d.ok ? 'Test sent to TG Bots!' : 'Error: ' + d.error, 'Telegram alert test completed');
       });
-
       document.addEventListener('click', e => {
         const delBtn = e.target.closest('[data-del-c]');
-        if (delBtn) {
-          removeCustomCoin(delBtn.dataset.delC);
-          return;
-        }
+        if (delBtn) return removeCustomCoin(delBtn.dataset.delC);
         const b = e.target.closest('[data-add-c]');
         if (b) {
           const c = coins.find(x => x.coin === b.dataset.addC);
@@ -1440,7 +1415,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           const trades = JSON.parse(localStorage.getItem(STORAGE_TRADES) || '[]');
           trades.push({ id: 'ft_' + Date.now(), coin: c.coin, side: b.dataset.addS, mode: 'single', entry: c.price, margin: 100, lev: 5, rsi: c.rsi });
           localStorage.setItem(STORAGE_TRADES, JSON.stringify(trades));
-          toast(`Added ${b.dataset.addS} ${c.pair} ($100 • 5x)`, `${b.dataset.addS} position logged for ${c.coin}`);
+          toast(`Added ${b.dataset.addS} ${c.pair} ($100 • 5x)`);
         }
       });
 
@@ -1448,133 +1423,32 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         const canvas = document.getElementById('waveBgCanvas');
         if (!canvas) return;
         const ctx = canvas.getContext('2d');
-        let w = 0, h = 0, dpr = Math.min(window.devicePixelRatio || 1, 2);
-        let t = 0;
-
-        function resize() {
-          w = window.innerWidth;
-          h = window.innerHeight;
-          canvas.width = Math.max(1, w) * dpr;
-          canvas.height = Math.max(1, h) * dpr;
-          ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-        }
-
-        function getDensitySettings() {
-          const mode = WAVE_MODES[waveDensityIdx] || 'HIGH';
-          if (mode === 'LOW') return { ribbonCount: 2, gridStep: 112, sparkCount: 4, ampScale: 0.72 };
-          if (mode === 'MED') return { ribbonCount: 4, gridStep: 84, sparkCount: 7, ampScale: 0.90 };
-          return { ribbonCount: 6, gridStep: 60, sparkCount: 12, ampScale: 1.12 };
-        }
-
-        function getLightSettings() {
-          const mode = LIGHT_MODES[ribbonLightIdx] || 'HIGH';
-          if (mode === 'LOW') return { alphaScale: 0.35, widthScale: 0.75, glowScale: 0.35 };
-          if (mode === 'MED') return { alphaScale: 0.68, widthScale: 0.92, glowScale: 0.70 };
-          return { alphaScale: 1.0, widthScale: 1.15, glowScale: 1.25 };
-        }
-
-        function rgbaWithScale(rgb, baseAlpha, scale) {
-          const a = Math.max(0.03, Math.min(1, baseAlpha * scale));
-          return `rgba(${rgb}, ${a.toFixed(3)})`;
-        }
-
-        function drawWaveRibbon(baseY, amp, freq, speed, phase, rgb, baseAlpha, lineW, glowBlur, light) {
-          ctx.save();
-          ctx.beginPath();
-          const step = 4;
-          for (let x = 0; x <= w + step; x += step) {
-            const normX = x / Math.max(1, w);
-            const envelope = Math.pow(Math.sin(normX * Math.PI), 0.52);
-            const surge = 1 + 0.42 * Math.sin(normX * 8 - t * speed * 1.7);
-            const y =
-              baseY +
-              Math.sin(x * freq + t * speed + phase) * amp * envelope * surge +
-              Math.cos(x * freq * 2.2 - t * speed * 1.4 + phase) * (amp * 0.42) * envelope;
-            if (x === 0) ctx.moveTo(x, y);
-            else ctx.lineTo(x, y);
-          }
-          const strokeCol = rgbaWithScale(rgb, baseAlpha, light.alphaScale);
-          ctx.strokeStyle = strokeCol;
-          ctx.lineWidth = Math.max(1, lineW * light.widthScale);
-          if (glowBlur > 0 && light.glowScale > 0.05) {
-            ctx.shadowColor = strokeCol;
-            ctx.shadowBlur = glowBlur * light.glowScale;
-          }
-          ctx.stroke();
-          ctx.restore();
-        }
-
+        let w = 0, h = 0, dpr = Math.min(window.devicePixelRatio || 1, 2), t = 0;
+        function resize() { w = window.innerWidth; h = window.innerHeight; canvas.width = Math.max(1, w) * dpr; canvas.height = Math.max(1, h) * dpr; ctx.setTransform(dpr, 0, 0, dpr, 0, 0); }
         resize();
         window.addEventListener('resize', resize);
-
         function frame() {
           t += 0.028;
           ctx.clearRect(0, 0, w, h);
-
-          const density = getDensitySettings();
-          const light = getLightSettings();
-
-          const bgGrad = ctx.createLinearGradient(0, 0, 0, h);
-          bgGrad.addColorStop(0, '#020712');
-          bgGrad.addColorStop(0.5, '#04142b');
-          bgGrad.addColorStop(1, '#020610');
-          ctx.fillStyle = bgGrad;
-          ctx.fillRect(0, 0, w, h);
-
-          ctx.strokeStyle = rgbaWithScale('103, 232, 249', 0.08, light.alphaScale);
-          ctx.lineWidth = 1;
-          ctx.beginPath();
-          for (let gx = 0; gx < w; gx += density.gridStep) {
-            ctx.moveTo(gx, 0);
-            ctx.lineTo(gx, h);
-          }
-          for (let gy = 0; gy < h; gy += density.gridStep) {
-            ctx.moveTo(0, gy);
-            ctx.lineTo(w, gy);
-          }
-          ctx.stroke();
-
+          const bg = ctx.createLinearGradient(0, 0, 0, h);
+          bg.addColorStop(0, '#020712'); bg.addColorStop(0.5, '#04142b'); bg.addColorStop(1, '#020610');
+          ctx.fillStyle = bg; ctx.fillRect(0, 0, w, h);
           const midY = h * 0.54;
-          const ribbons = [
-            { y: midY,       amp: 118 * density.ampScale, freq: 0.0110, spd:  3.0, ph: 2.2, rgb: '125, 211, 252', a: 0.96, lw: 3.4, gl: 28 },
-            { y: midY + 55,  amp:  88 * density.ampScale, freq: 0.0095, spd: -2.2, ph: 3.3, rgb: '52, 211, 153',  a: 0.80, lw: 2.8, gl: 22 },
-            { y: midY - 55,  amp:  88 * density.ampScale, freq: 0.0090, spd:  2.4, ph: 1.1, rgb: '103, 232, 249', a: 0.80, lw: 2.8, gl: 22 },
-            { y: midY + 110, amp:  64 * density.ampScale, freq: 0.0075, spd: -1.7, ph: 4.4, rgb: '192, 132, 252', a: 0.62, lw: 2.2, gl: 16 },
-            { y: midY - 110, amp:  62 * density.ampScale, freq: 0.0070, spd:  1.9, ph: 0.0, rgb: '34, 211, 238',  a: 0.60, lw: 2.2, gl: 16 },
-            { y: midY + 155, amp:  46 * density.ampScale, freq: 0.0062, spd:  1.4, ph: 5.1, rgb: '56, 189, 248',  a: 0.48, lw: 1.8, gl: 12 },
-          ];
-
-          for (let i = 0; i < Math.min(density.ribbonCount, ribbons.length); i++) {
-            const rb = ribbons[i];
-            drawWaveRibbon(rb.y, rb.amp, rb.freq, rb.spd, rb.ph, rb.rgb, rb.a, rb.lw, rb.gl, light);
+          const amp = (WAVE_MODES[waveDensityIdx] === 'LOW' ? 84 : WAVE_MODES[waveDensityIdx] === 'MED' ? 105 : 128);
+          const alpha = (LIGHT_MODES[ribbonLightIdx] === 'LOW' ? 0.35 : LIGHT_MODES[ribbonLightIdx] === 'MED' ? 0.68 : 0.96);
+          ctx.save();
+          ctx.beginPath();
+          for (let x = 0; x <= w + 4; x += 4) {
+            const env = Math.pow(Math.sin((x / Math.max(1, w)) * Math.PI), 0.52);
+            const y = midY + Math.sin(x * 0.011 + t * 3.0 + 2.2) * amp * env;
+            if (x === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
           }
-
-          const mainAmp = ribbons[0].amp;
-          for (let s = 0; s < density.sparkCount; s++) {
-            const prog = ((t * 0.16 + s / Math.max(1, density.sparkCount)) % 1 + 1) % 1;
-            const sx = prog * w;
-            const env = Math.pow(Math.sin(prog * Math.PI), 0.52);
-            const surge = 1 + 0.42 * Math.sin(prog * 8 - t * 3.0 * 1.7);
-            const sy =
-              midY +
-              Math.sin(sx * 0.0110 + t * 3.0 + 2.2) * mainAmp * env * surge +
-              Math.cos(sx * 0.0242 - t * 4.2 + 2.2) * (mainAmp * 0.42) * env;
-
-            ctx.save();
-            const isCyan = s % 2 === 0;
-            const sparkCol = rgbaWithScale(isCyan ? '165, 243, 252' : '110, 231, 183', 0.95, Math.max(0.45, light.alphaScale));
-            ctx.fillStyle = sparkCol;
-            ctx.shadowColor = sparkCol;
-            ctx.shadowBlur = 18 * light.glowScale;
-            ctx.beginPath();
-            ctx.arc(sx, sy, Math.max(2.2, 3.4 * light.widthScale), 0, Math.PI * 2);
-            ctx.fill();
-            ctx.restore();
-          }
-
+          ctx.strokeStyle = `rgba(125, 211, 252, ${alpha})`;
+          ctx.lineWidth = 3.2;
+          ctx.stroke();
+          ctx.restore();
           requestAnimationFrame(frame);
         }
-
         requestAnimationFrame(frame);
       })();
 
@@ -1707,6 +1581,8 @@ class WebTerminalHandler(BaseHTTPRequestHandler):
                     CONFIG["vwap_filter"] = bool(body["vwap_filter"])
                 if "funding_filter" in body:
                     CONFIG["funding_filter"] = bool(body["funding_filter"])
+                if "pivot_filter" in body:
+                    CONFIG["pivot_filter"] = bool(body["pivot_filter"])
                 if "scalp_alerts" in body:
                     CONFIG["scalp_alerts"] = bool(body["scalp_alerts"])
                 cfg_copy = dict(CONFIG)
@@ -1722,7 +1598,7 @@ class WebTerminalHandler(BaseHTTPRequestHandler):
             with STATE_LOCK:
                 cfg = dict(CONFIG)
             ok, err = send_telegram(
-                f"✅ <b>Strict 15m VWAP + 9/21 EMA + 14-RSI Bot Test OK!</b>\n"
+                f"✅ <b>Strict 15m VWAP + Pivots + 9/21 EMA + 14-RSI Bot Test OK!</b>\n"
                 f"TF: <b>{cfg['timeframe'].upper()}</b> | Pullback: <b>±{cfg['pullback_pct']:.2f}%</b>\n"
                 f"⏰ {now_ist_str()}"
             )
