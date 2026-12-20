@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Combined VWAP + 9/21 EMA + 14-RSI Scalping Terminal + AI Auto-Trading Simulator (`render_bot.py`)
+Combined VWAP + 9/21 EMA + 14-RSI + 14-ADX Scalping Terminal + AI Auto-Trading Simulator (`render_bot.py`)
 ------------------------------------------------------------------------------------------------
 - Starts with 3 Core Coins (BTC, ETH, SOL) + Custom Search & Type Coin Manager
 - Strict 15m Pullback + Closed-Candle Momentum / Rejection Confirmation
@@ -36,6 +36,8 @@ CONFIG = {
     "long_th": float(os.getenv("LONG_RSI_TH", "30")),
     "short_th": float(os.getenv("SHORT_RSI_TH", "70")),
     "pullback_pct": float(os.getenv("PULLBACK_PCT", "0.15")),
+    "adx_th": float(os.getenv("ADX_TH", "20")),
+    "adx_filter": os.getenv("ADX_FILTER_ENABLED", "true").strip().lower() in ("1", "true", "yes", "on"),
     "vwap_filter": os.getenv("VWAP_FILTER_ENABLED", "true").strip().lower() in ("1", "true", "yes", "on"),
     "funding_filter": os.getenv("FUNDING_FILTER_ENABLED", "true").strip().lower() in ("1", "true", "yes", "on"),
     "scalp_alerts": os.getenv("SCALP_ALERTS_ENABLED", "true").strip().lower() in ("1", "true", "yes", "on"),
@@ -150,6 +152,7 @@ def build_coin_lookup_maps(coins_list: list[dict]) -> tuple[dict[str, str], dict
 TF_MS = {"5m": 5 * 60 * 1000, "15m": 15 * 60 * 1000, "1h": 60 * 60 * 1000}
 OKX_BAR = {"5m": "5m", "15m": "15m", "1h": "1H"}
 RSI_PERIOD = 14
+ADX_PERIOD = 14
 IST = timezone(timedelta(hours=5, minutes=30))
 
 SESSION = requests.Session()
@@ -286,6 +289,88 @@ def compute_live_rsi(base_gain: float, base_loss: float, prev_close: float, live
         return 100.0
     rs = ag / al
     return round(100.0 - (100.0 / (1.0 + rs)), 2)
+
+
+def compute_adx_base(closed_candles: list[dict], period: int = ADX_PERIOD) -> dict | None:
+    """Computes Wilder-smoothed TR, +DM, -DM, and ADX state from closed candles."""
+    if not closed_candles or len(closed_candles) < (period * 2 + 1):
+        return None
+
+    trs, plus_dms, minus_dms = [], [], []
+    for i in range(1, len(closed_candles)):
+        h, l = closed_candles[i]["h"], closed_candles[i]["l"]
+        ph, pl, pc = closed_candles[i - 1]["h"], closed_candles[i - 1]["l"], closed_candles[i - 1]["c"]
+        tr = max(h - l, abs(h - pc), abs(l - pc))
+        up_move = h - ph
+        down_move = pl - l
+        pdm = up_move if (up_move > down_move and up_move > 0) else 0.0
+        mdm = down_move if (down_move > up_move and down_move > 0) else 0.0
+        trs.append(tr)
+        plus_dms.append(pdm)
+        minus_dms.append(mdm)
+
+    if len(trs) < period * 2:
+        return None
+
+    sm_tr = sum(trs[:period])
+    sm_pdm = sum(plus_dms[:period])
+    sm_mdm = sum(minus_dms[:period])
+
+    dxs = []
+    for i in range(period, len(trs)):
+        sm_tr = sm_tr - (sm_tr / period) + trs[i]
+        sm_pdm = sm_pdm - (sm_pdm / period) + plus_dms[i]
+        sm_mdm = sm_mdm - (sm_mdm / period) + minus_dms[i]
+        pdi = (100.0 * sm_pdm / sm_tr) if sm_tr > 0 else 0.0
+        mdi = (100.0 * sm_mdm / sm_tr) if sm_tr > 0 else 0.0
+        denom = pdi + mdi
+        dx = (100.0 * abs(pdi - mdi) / denom) if denom > 0 else 0.0
+        dxs.append(dx)
+
+    if len(dxs) < period:
+        return None
+
+    adx = sum(dxs[:period]) / period
+    for dx in dxs[period:]:
+        adx = ((adx * (period - 1)) + dx) / period
+
+    last = closed_candles[-1]
+    return {
+        "sm_tr": sm_tr,
+        "sm_pdm": sm_pdm,
+        "sm_mdm": sm_mdm,
+        "adx": adx,
+        "prev_h": last["h"],
+        "prev_l": last["l"],
+        "prev_c": last["c"],
+    }
+
+
+def compute_live_adx(adx_base: dict | None, cur_h: float, cur_l: float, live_price: float, period: int = ADX_PERIOD):
+    """Updates Wilder's ADX, +DI, -DI with the live developing candle."""
+    if not adx_base or live_price is None:
+        return None, None, None
+    h = max(cur_h, live_price) if cur_h is not None else live_price
+    l = min(cur_l, live_price) if cur_l is not None else live_price
+    ph, pl, pc = adx_base["prev_h"], adx_base["prev_l"], adx_base["prev_c"]
+
+    tr = max(h - l, abs(h - pc), abs(l - pc))
+    up_move = h - ph
+    down_move = pl - l
+    pdm = up_move if (up_move > down_move and up_move > 0) else 0.0
+    mdm = down_move if (down_move > up_move and down_move > 0) else 0.0
+
+    sm_tr = adx_base["sm_tr"] - (adx_base["sm_tr"] / period) + tr
+    sm_pdm = adx_base["sm_pdm"] - (adx_base["sm_pdm"] / period) + pdm
+    sm_mdm = adx_base["sm_mdm"] - (adx_base["sm_mdm"] / period) + mdm
+
+    pdi = (100.0 * sm_pdm / sm_tr) if sm_tr > 0 else 0.0
+    mdi = (100.0 * sm_mdm / sm_tr) if sm_tr > 0 else 0.0
+    denom = pdi + mdi
+    dx = (100.0 * abs(pdi - mdi) / denom) if denom > 0 else 0.0
+    live_adx = ((adx_base["adx"] * (period - 1)) + dx) / period
+
+    return round(live_adx, 2), round(pdi, 2), round(mdi, 2)
 
 
 def compute_vwap_base(closed_candles: list[dict], day_start_ms: int):
@@ -881,7 +966,7 @@ def evaluate_signal(price: float, rsi: float, vwap: float, funding, cfg: dict) -
     return "WAIT"
 
 
-def evaluate_scalp_setup(price: float, rsi: float, vwap: float, ema9: float, ema21: float, candle_conf: dict, cfg: dict) -> dict:
+def evaluate_scalp_setup(price: float, rsi: float, vwap: float, ema9: float, ema21: float, candle_conf: dict, cfg: dict, adx: float = None, plus_di: float = None, minus_di: float = None) -> dict:
     if None in (price, rsi, vwap, ema9, ema21) or price <= 0 or ema21 <= 0:
         return {"code": "WAIT", "label": "SYNCING...", "trend": "NEUTRAL"}
 
@@ -896,8 +981,13 @@ def evaluate_scalp_setup(price: float, rsi: float, vwap: float, ema9: float, ema
     dist_vwap_pct = abs(price - vwap) / price * 100.0
     near_zone = (dist_ema21_pct <= pb_zone) or (dist_vwap_pct <= pb_zone)
 
-    bull_ok = bull_trend and near_zone and (48.0 <= rsi <= 62.0) and bool(candle_conf.get("bull_confirmed"))
-    bear_ok = bear_trend and near_zone and (38.0 <= rsi <= 52.0) and bool(candle_conf.get("bear_confirmed"))
+    adx_th = float(cfg.get("adx_th", 20.0))
+    adx_on = bool(cfg.get("adx_filter", True))
+    adx_bull_ok = (not adx_on) or (adx is None) or (adx >= adx_th and (plus_di is None or minus_di is None or plus_di >= minus_di))
+    adx_bear_ok = (not adx_on) or (adx is None) or (adx >= adx_th and (plus_di is None or minus_di is None or minus_di >= plus_di))
+
+    bull_ok = bull_trend and near_zone and (48.0 <= rsi <= 62.0) and bool(candle_conf.get("bull_confirmed")) and adx_bull_ok
+    bear_ok = bear_trend and near_zone and (38.0 <= rsi <= 52.0) and bool(candle_conf.get("bear_confirmed")) and adx_bear_ok
 
     if bull_ok:
         return {"code": "SCALP_LONG", "label": "LONG • STRICT PULLBACK", "trend": "BULL"}
@@ -962,7 +1052,7 @@ def send_telegram(html_text: str, token: str = None, chat_id: str = None):
     return False, " | ".join(errors)
 
 
-def format_signal_msg(item: dict, side: str, price: float, rsi: float, vwap: float, vwap_diff: float, ema9: float, ema21: float, scalp_lbl: str, funding, source: str, cfg: dict) -> str:
+def format_signal_msg(item: dict, side: str, price: float, rsi: float, vwap: float, vwap_diff: float, ema9: float, ema21: float, scalp_lbl: str, funding, source: str, cfg: dict, adx: float = None, plus_di: float = None, minus_di: float = None) -> str:
     is_long = "LONG" in side
     icon = "🟢" if is_long else "🔴"
     tp = price * 1.0628 if is_long else price * 0.9372
@@ -976,6 +1066,9 @@ def format_signal_msg(item: dict, side: str, price: float, rsi: float, vwap: flo
         active_filters.append("VWAP")
     if cfg["funding_filter"]:
         active_filters.append("Funding")
+    if cfg.get("adx_filter"):
+        active_filters.append(f"ADX>={cfg.get('adx_th', 20):g}")
+    adx_str = f"{adx:.1f} (+DI {plus_di:.1f} / -DI {minus_di:.1f})" if (adx is not None and plus_di is not None and minus_di is not None) else "N/A"
     filter_tag = f" [{'+'.join(active_filters)} ON]" if active_filters else ""
 
     return (
@@ -986,6 +1079,7 @@ def format_signal_msg(item: dict, side: str, price: float, rsi: float, vwap: flo
         f"💵 <b>Mark Price:</b> ${fmt_price(price)}\n"
         f"📈 <b>Daily VWAP:</b> ${fmt_price(vwap)} ({vwap_pos} {fmt_pct(vwap_diff)})\n"
         f"〰️ <b>9 / 21 EMA:</b> ${fmt_price(ema9)} / ${fmt_price(ema21)}\n"
+        f"📐 <b>ADX (14):</b> {adx_str}\n"
         f"💰 <b>8h Funding:</b> {fmt_funding(funding)}\n"
         f"🎯 <b>Target (±6.28%):</b> ${fmt_price(tp)}\n"
         f"🔁 <b>Next Avg (±3.14%):</b> ${fmt_price(avg)}\n"
@@ -1027,6 +1121,9 @@ def seed_initial_snapshot(coins_list: list[dict] | None = None):
             "candleNote": "Syncing...",
             "funding": None,
             "rsi": None,
+            "adx": None,
+            "plusDi": None,
+            "minusDi": None,
             "rsiRank": None,
             "signal": "LOAD",
             "source": feed or "Live",
@@ -1053,6 +1150,7 @@ def sync_all_candle_histories(tf: str, coin_cache: dict, coins_list: list[dict])
         closed_closes = [k["c"] for k in closed]
         prev_close = closed_closes[-1]
         base_gain, base_loss = compute_wilder_base(closed_closes, RSI_PERIOD)
+        adx_base = compute_adx_base(closed, ADX_PERIOD)
         ema9_series = compute_ema_series(closed_closes, 9)
         ema21_series = compute_ema_series(closed_closes, 21)
         last_ema9 = ema9_series[-1] if ema9_series else prev_close
@@ -1069,6 +1167,7 @@ def sync_all_candle_histories(tf: str, coin_cache: dict, coins_list: list[dict])
             "prev_close": prev_close,
             "base_gain": base_gain,
             "base_loss": base_loss,
+            "adx_base": adx_base,
             "base_ema9": last_ema9,
             "base_ema21": last_ema21,
             "candle_conf": candle_conf,
@@ -1160,6 +1259,9 @@ def scanner_worker():
                     "candleNote": "Syncing...",
                     "funding": None,
                     "rsi": None,
+                    "adx": None,
+                    "plusDi": None,
+                    "minusDi": None,
                     "signal": "LOAD",
                     "source": batch_feed or "Syncing",
                 })
@@ -1174,13 +1276,14 @@ def scanner_worker():
             change_pct = ((price - prev_close) / prev_close) * 100.0 if prev_close else 0.0
             rsi = compute_live_rsi(c["base_gain"], c["base_loss"], prev_close, price, RSI_PERIOD)
             vwap, vwap_diff = compute_live_vwap(c, price)
+            adx, plus_di, minus_di = compute_live_adx(c.get("adx_base"), c.get("cur_high"), c.get("cur_low"), price, ADX_PERIOD)
             ema9 = compute_live_ema(c.get("base_ema9"), price, 9)
             ema21 = compute_live_ema(c.get("base_ema21"), price, 21)
             candle_conf = c.get("candle_conf") or {}
             funding = c.get("funding")
 
             sig = evaluate_signal(price, rsi, vwap, funding, cfg)
-            scalp = evaluate_scalp_setup(price, rsi, vwap, ema9, ema21, candle_conf, cfg)
+            scalp = evaluate_scalp_setup(price, rsi, vwap, ema9, ema21, candle_conf, cfg, adx=adx, plus_di=plus_di, minus_di=minus_di)
             feed_name = batch_feed or c.get("source", "Live")
 
             scanned_rows.append({
@@ -1201,6 +1304,9 @@ def scanner_worker():
                 "candleNote": candle_conf.get("note", ""),
                 "funding": funding,
                 "rsi": rsi,
+                "adx": adx,
+                "plusDi": plus_di,
+                "minusDi": minus_di,
                 "signal": sig,
                 "source": feed_name,
             })
@@ -1217,7 +1323,8 @@ def scanner_worker():
                 if now_ts - last_sent.get(key, 0) >= cooldown_sec:
                     msg = format_signal_msg(
                         item, alert_side, price, rsi, vwap, vwap_diff,
-                        ema9, ema21, scalp["label"], funding, feed_name, cfg
+                        ema9, ema21, scalp["label"], funding, feed_name, cfg,
+                        adx=adx, plus_di=plus_di, minus_di=minus_di
                     )
                     ok, _ = send_telegram(msg)
                     if ok:
@@ -1400,7 +1507,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           <div class="brand-icon mono">J.A</div>
           <div>
             <div class="brand-title">
-              <span>Strict 15m VWAP + 9/21 EMA + 14-RSI Terminal</span>
+              <span>Strict 15m VWAP + 9/21 EMA + 14-RSI + 14-ADX Terminal</span>
               <span id="headerTfBadge" class="pill pill-tf mono">15M</span>
               <span id="headerCoinCountBadge" class="pill pill-cloud mono">3 COINS • CUSTOM SEARCH</span>
               <span id="headerDojoBadge" class="pill pill-dojo mono">🤖 TRADE DOJO SIM: ON</span>
@@ -1433,6 +1540,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         <div class="control-group"><label for="longThInput" class="text-green">Long RSI &lt;</label><input id="longThInput" type="number" min="10" max="55" value="30" class="mono text-green" /></div>
         <div class="control-group"><label for="shortThInput" class="text-red">Short RSI &gt;</label><input id="shortThInput" type="number" min="45" max="90" value="70" class="mono text-red" /></div>
         <div class="control-group"><label for="pullbackInput" class="text-cyan">Pullback ±%</label><input id="pullbackInput" type="number" step="0.05" min="0.05" max="2.0" value="0.15" class="mono text-cyan" /></div>
+        <div class="control-group"><label for="adxThInput" class="text-amber">ADX &gt;=</label><input id="adxThInput" type="number" step="1" min="5" max="60" value="20" class="mono text-amber" /></div>
+        <button id="adxFilterToggleBtn" type="button" class="btn btn-vwap active"><span id="adxFilterLabel">📐 ADX Filter: ON</span></button>
         <button id="vwapFilterToggleBtn" type="button" class="btn btn-vwap active"><span id="vwapFilterLabel">⚡ VWAP Filter: ON</span></button>
         <button id="fundingFilterToggleBtn" type="button" class="btn btn-funding active"><span id="fundingFilterLabel">💰 Funding Filter: ON</span></button>
         <button id="scalpAlertToggleBtn" type="button" class="btn btn-scalp active"><span id="scalpAlertLabel">🎯 Strict TG: ON</span></button>
@@ -1462,13 +1571,13 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           <thead>
             <tr>
               <th>Rank</th><th>Pair</th><th class="text-right">Mark Price</th><th class="text-right">Session VWAP (UTC)</th>
-              <th class="text-right">9 / 21 EMA</th><th class="text-right">14-RSI</th><th class="text-center">Strict Scalp Setup</th>
+              <th class="text-right">9 / 21 EMA</th><th class="text-right">14-RSI</th><th class="text-right">14-ADX (+DI/-DI)</th><th class="text-center">Strict Scalp Setup</th>
               <th class="text-center">Candle Check</th><th class="text-center">RSI Signal</th><th class="text-right">Target ±6.28%</th>
               <th class="text-right">Hard SL ±2.0%</th><th class="text-center">Sim Trade (Manual)</th>
             </tr>
           </thead>
           <tbody id="screenerTbody">
-            <tr><td colspan="12" style="padding:28px;text-align:center;">Connecting to live feed...</td></tr>
+            <tr><td colspan="13" style="padding:28px;text-align:center;">Connecting to live feed...</td></tr>
           </tbody>
         </table>
       </div>
@@ -1612,7 +1721,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const WAVE_MODES = ['HIGH', 'MED', 'LOW'];
       const LIGHT_MODES = ['HIGH', 'MED', 'LOW'];
 
-      let cfg = { timeframe: '15m', long_th: 30, short_th: 70, pullback_pct: 0.15, vwap_filter: true, funding_filter: true, scalp_alerts: true };
+      let cfg = { timeframe: '15m', long_th: 30, short_th: 70, pullback_pct: 0.15, adx_th: 20, adx_filter: true, vwap_filter: true, funding_filter: true, scalp_alerts: true };
       let simCfg = { enabled: true, initial_balance: 1000, margin: 100, leverage: 5, tp_pct: 2.0, sl_pct: 1.0, max_positions: 3, trigger_mode: 'ALL', auto_reverse: true, tg_sim_alerts: false };
       let coins = [];
       let activeCoinSymbols = ['BTC', 'ETH', 'SOL'];
@@ -1902,6 +2011,9 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             if (document.activeElement !== document.getElementById('pullbackInput')) document.getElementById('pullbackInput').value = pb.toFixed(2);
             if (document.activeElement !== document.getElementById('longThInput')) document.getElementById('longThInput').value = cfg.long_th;
             if (document.activeElement !== document.getElementById('shortThInput')) document.getElementById('shortThInput').value = cfg.short_th;
+            if (document.activeElement !== document.getElementById('adxThInput')) document.getElementById('adxThInput').value = cfg.adx_th ?? 20;
+            document.getElementById('adxFilterLabel').textContent = `📐 ADX Filter: ${cfg.adx_filter ? 'ON' : 'OFF'}`;
+            document.getElementById('adxFilterToggleBtn').classList.toggle('active', !!cfg.adx_filter);
             document.querySelectorAll('.btn-tf').forEach(b => b.classList.toggle('active', b.dataset.tf === cfg.timeframe));
             document.getElementById('vwapFilterLabel').textContent = `⚡ VWAP Filter: ${cfg.vwap_filter ? 'ON' : 'OFF'}`;
             document.getElementById('fundingFilterLabel').textContent = `💰 Funding Filter: ${cfg.funding_filter ? 'ON' : 'OFF'}`;
@@ -1972,6 +2084,14 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
                   <span class="text-amber">$${fmtP(c.ema21)}</span>
                 </td>
                 <td class="text-right mono" style="font-weight:700;">${c.rsi != null ? c.rsi.toFixed(2) : '--'}</td>
+                <td class="text-right mono">
+                  <span class="${c.adx != null && c.adx >= (cfg.adx_th ?? 20) ? 'text-cyan' : 'text-dim'}" style="font-weight:700;">${c.adx != null ? c.adx.toFixed(1) : '--'}</span>
+                  <div style="font-size:10px;">
+                    <span class="text-green">+${c.plusDi != null ? c.plusDi.toFixed(0) : '-'}</span>
+                    <span class="text-dim">/</span>
+                    <span class="text-red">-${c.minusDi != null ? c.minusDi.toFixed(0) : '-'}</span>
+                  </div>
+                </td>
                 <td class="text-center"><span class="badge ${scalpCls}">${c.scalpLabel || 'WAIT'}</span></td>
                 <td class="text-center text-muted" style="font-size:11px;">${c.candleNote || '--'}</td>
                 <td class="text-center"><span class="badge ${cls}">${c.signal}</span></td>
@@ -2003,6 +2123,11 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         const v = parseFloat(e.target.value);
         if (!isNaN(v) && v >= 0.05 && v <= 2.0) pushCfg({ pullback_pct: v });
       });
+      document.getElementById('adxThInput').addEventListener('change', e => {
+        const v = parseFloat(e.target.value);
+        if (!isNaN(v) && v >= 5 && v <= 60) pushCfg({ adx_th: v });
+      });
+      document.getElementById('adxFilterToggleBtn').addEventListener('click', () => pushCfg({ adx_filter: !cfg.adx_filter }));
       document.getElementById('vwapFilterToggleBtn').addEventListener('click', () => pushCfg({ vwap_filter: !cfg.vwap_filter }));
       document.getElementById('fundingFilterToggleBtn').addEventListener('click', () => pushCfg({ funding_filter: !cfg.funding_filter }));
       document.getElementById('scalpAlertToggleBtn').addEventListener('click', () => pushCfg({ scalp_alerts: !cfg.scalp_alerts }));
@@ -2289,6 +2414,12 @@ class WebTerminalHandler(BaseHTTPRequestHandler):
                     v = float(body["pullback_pct"])
                     if 0.05 <= v <= 2.0:
                         CONFIG["pullback_pct"] = round(v, 3)
+                if "adx_th" in body:
+                    v = float(body["adx_th"])
+                    if 5.0 <= v <= 60.0:
+                        CONFIG["adx_th"] = round(v, 1)
+                if "adx_filter" in body:
+                    CONFIG["adx_filter"] = bool(body["adx_filter"])
                 if "vwap_filter" in body:
                     CONFIG["vwap_filter"] = bool(body["vwap_filter"])
                 if "funding_filter" in body:
