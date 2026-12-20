@@ -469,6 +469,8 @@ def open_sim_position(
     custom_leverage: float = None,
     custom_tp_pct: float = None,
     custom_sl_pct: float = None,
+    custom_tp_price: float = None,
+    custom_sl_price: float = None,
 ) -> tuple[bool, str, dict | None]:
     if not entry_price or entry_price <= 0:
         return False, "Invalid live price", None
@@ -505,14 +507,41 @@ def open_sim_position(
             return False, f"Insufficient balance (Need ${required:.2f}, Have ${SIM_STATE['balance']:.2f})", None
 
         qty = notional / entry_price
+        tpsl_manual = False
         if side == "LONG":
-            tp_price = entry_price * (1.0 + tp_pct / 100.0)
-            sl_price = entry_price * (1.0 - sl_pct / 100.0)
+            tp_price = entry_price * (1.0 + tp_pct / 100.0) if tp_pct > 0 else None
+            sl_price = entry_price * (1.0 - sl_pct / 100.0) if sl_pct > 0 else None
             liq_price = entry_price * max(0.0001, 1.0 - (0.90 / leverage))
         else:
-            tp_price = entry_price * (1.0 - tp_pct / 100.0)
-            sl_price = entry_price * (1.0 + sl_pct / 100.0)
+            tp_price = entry_price * (1.0 - tp_pct / 100.0) if tp_pct > 0 else None
+            sl_price = entry_price * (1.0 + sl_pct / 100.0) if sl_pct > 0 else None
             liq_price = entry_price * (1.0 + (0.90 / leverage))
+
+        if custom_tp_price is not None:
+            tpsl_manual = True
+            if custom_tp_price == 0:
+                tp_price = None
+                tp_pct = 0.0
+            else:
+                if side == "LONG" and custom_tp_price <= entry_price:
+                    return False, f"LONG TP (${fmt_price(custom_tp_price)}) must be above Entry (${fmt_price(entry_price)})", None
+                if side == "SHORT" and custom_tp_price >= entry_price:
+                    return False, f"SHORT TP (${fmt_price(custom_tp_price)}) must be below Entry (${fmt_price(entry_price)})", None
+                tp_price = float(custom_tp_price)
+                tp_pct = round(abs(tp_price - entry_price) / entry_price * 100.0, 2)
+
+        if custom_sl_price is not None:
+            tpsl_manual = True
+            if custom_sl_price == 0:
+                sl_price = None
+                sl_pct = 0.0
+            else:
+                if side == "LONG" and custom_sl_price >= entry_price:
+                    return False, f"LONG SL (${fmt_price(custom_sl_price)}) must be below Entry (${fmt_price(entry_price)})", None
+                if side == "SHORT" and custom_sl_price <= entry_price:
+                    return False, f"SHORT SL (${fmt_price(custom_sl_price)}) must be above Entry (${fmt_price(entry_price)})", None
+                sl_price = float(custom_sl_price)
+                sl_pct = round(abs(sl_price - entry_price) / entry_price * 100.0, 2)
 
         SIM_STATE["balance"] -= required
         SIM_STATE["total_fees"] += entry_fee
@@ -536,6 +565,7 @@ def open_sim_position(
             "sl_pct": sl_pct,
             "tp_price": tp_price,
             "sl_price": sl_price,
+            "tpsl_manual": tpsl_manual,
             "liq_price": liq_price,
             "unrealized_pnl": 0.0,
             "roi_pct": 0.0,
@@ -550,13 +580,59 @@ def open_sim_position(
             tg_msg = (
                 f"🤖 <b>[SIM {source}] {icon} OPEN {side} {pair}</b>\n"
                 f"💵 Entry: ${fmt_price(entry_price)} | Margin: ${margin:.2f} ({leverage:g}x)\n"
-                f"🎯 TP: ${fmt_price(tp_price)} (+{tp_pct}%) | 🛑 SL: ${fmt_price(sl_price)} (-{sl_pct}%)\n"
+                f"🎯 TP: {('$' + fmt_price(tp_price)) if tp_price else 'OFF'} | 🛑 SL: {('$' + fmt_price(sl_price)) if sl_price else 'OFF'}\n"
                 f"⚡ Reason: {pos['reason']}\n⏰ {now_ist_str()}"
             )
 
     if tg_msg:
         send_telegram(tg_msg)
     return True, "Opened", pos
+
+
+def update_sim_position_tpsl(pos_id: str, tp_price=None, sl_price=None) -> tuple[bool, str, dict | None]:
+    """Manually update or clear TP / SL price on an open simulated position."""
+    with STATE_LOCK:
+        pos = next((p for p in SIM_STATE["positions"] if p["id"] == pos_id), None)
+        if pos is None:
+            return False, "Position not found", None
+
+        mark = float(pos.get("mark") or pos["entry"])
+        entry = float(pos["entry"])
+        side = pos["side"]
+
+        new_tp = pos.get("tp_price")
+        new_sl = pos.get("sl_price")
+
+        if tp_price is not None:
+            if tp_price == "" or float(tp_price) <= 0:
+                new_tp = None
+            else:
+                val = float(tp_price)
+                if side == "LONG" and val <= mark:
+                    return False, f"LONG TP (${fmt_price(val)}) must be above Mark Price (${fmt_price(mark)})", None
+                if side == "SHORT" and val >= mark:
+                    return False, f"SHORT TP (${fmt_price(val)}) must be below Mark Price (${fmt_price(mark)})", None
+                new_tp = val
+
+        if sl_price is not None:
+            if sl_price == "" or float(sl_price) <= 0:
+                new_sl = None
+            else:
+                val = float(sl_price)
+                if side == "LONG" and val >= mark:
+                    return False, f"LONG SL (${fmt_price(val)}) must be below Mark Price (${fmt_price(mark)})", None
+                if side == "SHORT" and val <= mark:
+                    return False, f"SHORT SL (${fmt_price(val)}) must be above Mark Price (${fmt_price(mark)})", None
+                new_sl = val
+
+        pos["tp_price"] = new_tp
+        pos["sl_price"] = new_sl
+        pos["tp_pct"] = round(((new_tp - entry) / entry * 100.0) if side == "LONG" else ((entry - new_tp) / entry * 100.0), 2) if new_tp else 0.0
+        pos["sl_pct"] = round(((entry - new_sl) / entry * 100.0) if side == "LONG" else ((new_sl - entry) / entry * 100.0), 2) if new_sl else 0.0
+        pos["tpsl_manual"] = True
+        updated = dict(pos)
+
+    return True, "TP/SL updated", updated
 
 
 def close_sim_position(pos_id: str, exit_price: float = None, reason: str = "MANUAL") -> tuple[bool, str, dict | None]:
@@ -645,19 +721,21 @@ def process_sim_tick(scanned_rows: list[dict]):
             pos["unrealized_pnl"] = round(gross, 4)
             pos["roi_pct"] = round(roi, 2)
 
+            tp_px = pos.get("tp_price")
+            sl_px = pos.get("sl_price")
             if pos["side"] == "LONG":
                 if px <= pos["liq_price"]:
                     to_close.append((pos["id"], px, "LIQUIDATED"))
-                elif px >= pos["tp_price"]:
+                elif tp_px is not None and px >= tp_px:
                     to_close.append((pos["id"], px, "TP HIT"))
-                elif px <= pos["sl_price"]:
+                elif sl_px is not None and px <= sl_px:
                     to_close.append((pos["id"], px, "SL HIT"))
             else:
                 if px >= pos["liq_price"]:
                     to_close.append((pos["id"], px, "LIQUIDATED"))
-                elif px <= pos["tp_price"]:
+                elif tp_px is not None and px <= tp_px:
                     to_close.append((pos["id"], px, "TP HIT"))
-                elif px >= pos["sl_price"]:
+                elif sl_px is not None and px >= sl_px:
                     to_close.append((pos["id"], px, "SL HIT"))
 
     for pid, px, reason in to_close:
@@ -950,7 +1028,7 @@ def fetch_live_prices_batch(coins_list: list[dict]) -> tuple[str, dict[str, floa
 # =============================================================================
 # 6. STRICT SIGNAL ENGINE & DUAL TELEGRAM SENDER
 # =============================================================================
-def evaluate_signal(price: float, rsi: float, vwap: float, funding, cfg: dict) -> str:
+def evaluate_signal(price: float, rsi: float, vwap: float, funding, cfg: dict, adx: float = None, plus_di: float = None, minus_di: float = None) -> str:
     if rsi is None or price is None:
         return "WAIT"
     above_vwap = (not cfg["vwap_filter"]) or (vwap is not None and price >= vwap)
@@ -959,9 +1037,14 @@ def evaluate_signal(price: float, rsi: float, vwap: float, funding, cfg: dict) -
     long_funding_ok = (not cfg["funding_filter"]) or (funding is None) or (funding <= 0.0001)
     short_funding_ok = (not cfg["funding_filter"]) or (funding is None) or (funding >= 0.0)
 
-    if rsi < cfg["long_th"] and above_vwap and long_funding_ok:
+    adx_th = float(cfg.get("adx_th", 20.0))
+    adx_on = bool(cfg.get("adx_filter", True))
+    adx_long_ok = (not adx_on) or (adx is None) or (adx >= adx_th and (plus_di is None or minus_di is None or plus_di >= minus_di))
+    adx_short_ok = (not adx_on) or (adx is None) or (adx >= adx_th and (plus_di is None or minus_di is None or minus_di >= plus_di))
+
+    if rsi < cfg["long_th"] and above_vwap and long_funding_ok and adx_long_ok:
         return "LONG"
-    if rsi > cfg["short_th"] and below_vwap and short_funding_ok:
+    if rsi > cfg["short_th"] and below_vwap and short_funding_ok and adx_short_ok:
         return "SHORT"
     return "WAIT"
 
@@ -1282,7 +1365,7 @@ def scanner_worker():
             candle_conf = c.get("candle_conf") or {}
             funding = c.get("funding")
 
-            sig = evaluate_signal(price, rsi, vwap, funding, cfg)
+            sig = evaluate_signal(price, rsi, vwap, funding, cfg, adx=adx, plus_di=plus_di, minus_di=minus_di)
             scalp = evaluate_scalp_setup(price, rsi, vwap, ema9, ema21, candle_conf, cfg, adx=adx, plus_di=plus_di, minus_di=minus_di)
             feed_name = batch_feed or c.get("source", "Live")
 
@@ -1496,6 +1579,30 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     .badge-neutral { background: rgba(15, 23, 42, 0.25); color: #e2e8f0; border-color: rgba(148, 163, 184, 0.35); }
     .toast-wrap { position: fixed; bottom: 16px; right: 16px; z-index: 60; display: flex; flex-direction: column; gap: 8px; }
     .toast { padding: 10px 14px; border-radius: 10px; font-size: 12px; font-weight: 600; background: rgba(6, 15, 30, 0.88); border: 1px solid var(--border-light); color: var(--text-main); }
+    .modal-backdrop {
+      display: none; position: fixed; inset: 0; z-index: 90; background: rgba(2, 7, 18, 0.78);
+      backdrop-filter: blur(6px); align-items: center; justify-content: center; padding: 16px;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal-card {
+      width: 100%; max-width: 460px; background: rgba(6, 16, 34, 0.96); border: 1px solid var(--purple-border);
+      border-radius: 14px; padding: 18px; box-shadow: 0 20px 50px rgba(0, 0, 0, 0.85);
+    }
+    .modal-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; }
+    .modal-title { font-size: 15px; font-weight: 800; color: var(--purple-light); }
+    .modal-meta { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; padding: 8px 10px; border-radius: 8px; background: rgba(4, 12, 24, 0.65); border: 1px solid var(--border); margin-bottom: 14px; font-size: 12px; }
+    .modal-field { margin-bottom: 12px; }
+    .modal-field label { display: flex; justify-content: space-between; font-size: 12px; font-weight: 700; margin-bottom: 5px; }
+    .modal-input {
+      width: 100% !important; text-align: left !important; padding: 8px 10px !important; font-size: 14px !important;
+      background: rgba(4, 12, 24, 0.75); color: var(--text-main); border: 1px solid var(--border-light); border-radius: 8px;
+    }
+    .preset-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+    .btn-preset { padding: 3px 8px; font-size: 11px; border-radius: 6px; background: rgba(15, 23, 42, 0.65); border: 1px solid var(--border); color: var(--text-muted); cursor: pointer; }
+    .btn-preset:hover { border-color: var(--cyan-light); color: var(--cyan-light); }
+    .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+    .btn-tpsl { padding: 4px 8px; font-size: 11px; background: rgba(168, 85, 247, 0.18); color: var(--purple-light); border-color: var(--purple-border); border-radius: 6px; }
+    .manual-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
   </style>
 </head>
 <body>
@@ -1558,8 +1665,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     <section class="kpi-grid">
       <div class="kpi-card"><div class="kpi-top"><span>Live Sync</span><span id="kpiTfTag" class="mono text-cyan">15m</span></div><div id="kpiSyncTime" class="kpi-val mono" style="font-size: 16px;">--:--:-- IST</div><div id="kpiFeedDetail" class="kpi-sub">Loading...</div></div>
       <div class="kpi-card"><div class="kpi-top"><span>Strict Pullbacks</span><span id="kpiPbTag" class="text-cyan mono">±0.15%</span></div><div class="kpi-val mono"><span id="kpiScalpCount" class="text-cyan">0</span><span id="kpiScalpTotal" class="text-dim" style="font-size: 12px;">/ 3</span></div><div id="kpiScalpSub" class="kpi-sub">RSI 48–62 L / 38–52 S + Wick</div></div>
-      <div class="kpi-card"><div class="kpi-top"><span>RSI Long Signals</span><span class="text-green">LIVE</span></div><div class="kpi-val mono"><span id="kpiLongCount" class="text-green">0</span><span id="kpiLongTotal" class="text-dim" style="font-size: 12px;">/ 3</span></div><div class="kpi-sub">Oversold + VWAP + Funding</div></div>
-      <div class="kpi-card"><div class="kpi-top"><span>RSI Short Signals</span><span class="text-red">LIVE</span></div><div class="kpi-val mono"><span id="kpiShortCount" class="text-red">0</span><span id="kpiShortTotal" class="text-dim" style="font-size: 12px;">/ 3</span></div><div class="kpi-sub">Overbought + VWAP + Funding</div></div>
+      <div class="kpi-card"><div class="kpi-top"><span>RSI Long Signals</span><span class="text-green">LIVE</span></div><div class="kpi-val mono"><span id="kpiLongCount" class="text-green">0</span><span id="kpiLongTotal" class="text-dim" style="font-size: 12px;">/ 3</span></div><div class="kpi-sub">Oversold + VWAP + Funding + ADX</div></div>
+      <div class="kpi-card"><div class="kpi-top"><span>RSI Short Signals</span><span class="text-red">LIVE</span></div><div class="kpi-val mono"><span id="kpiShortCount" class="text-red">0</span><span id="kpiShortTotal" class="text-dim" style="font-size: 12px;">/ 3</span></div><div class="kpi-sub">Overbought + VWAP + Funding + ADX</div></div>
       <div class="kpi-card"><div class="kpi-top"><span>Most Oversold</span><span class="text-green mono">Lowest RSI</span></div><div class="kpi-val"><span id="kpiOversoldCoin" style="font-size: 16px;">--</span><span id="kpiOversoldRsi" class="mono text-green">--</span></div><div id="kpiOversoldPrice" class="kpi-sub mono">Mark: --</div></div>
       <div class="kpi-card"><div class="kpi-top"><span>Most Overbought</span><span class="text-red mono">Highest RSI</span></div><div class="kpi-val"><span id="kpiOverboughtCoin" style="font-size: 16px;">--</span><span id="kpiOverboughtRsi" class="mono text-red">--</span></div><div id="kpiOverboughtPrice" class="kpi-sub mono">Mark: --</div></div>
     </section>
@@ -1593,6 +1700,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           <span id="simStatusPill" class="pill pill-cloud mono">AI AUTO: ACTIVE</span>
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button id="simManualOrderBtn" type="button" class="btn btn-sim-on">🎯 Manual Order (SL/TP)</button>
           <button id="simCloseAllBtn" type="button" class="btn btn-danger">✖ Close All Positions</button>
           <button id="simResetBtn" type="button" class="btn">🔄 Reset Wallet</button>
         </div>
@@ -1700,6 +1808,98 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     </section>
   </main>
 
+  <!-- EDIT MANUAL TP / SL MODAL -->
+  <div id="tpslModal" class="modal-backdrop">
+    <div class="modal-card">
+      <div class="modal-head">
+        <div class="modal-title mono">✏️ Manual TP / SL — <span id="tpslPairLabel">--</span></div>
+        <button id="tpslCloseX" type="button" class="btn" style="padding:3px 8px;">✕</button>
+      </div>
+      <div class="modal-meta mono">
+        <div><div class="text-dim" style="font-size:10px;">SIDE / ENTRY</div><div id="tpslEntryMeta">--</div></div>
+        <div><div class="text-dim" style="font-size:10px;">MARK PRICE</div><div id="tpslMarkMeta" class="text-cyan">--</div></div>
+        <div><div class="text-dim" style="font-size:10px;">LIQ PRICE</div><div id="tpslLiqMeta" class="text-amber">--</div></div>
+      </div>
+      <div class="modal-field">
+        <label class="text-green"><span>🎯 Take Profit Price ($)</span><span id="tpslEstProfit" class="mono">--</span></label>
+        <input id="tpslTpInput" type="number" step="any" class="modal-input mono" placeholder="Leave blank or 0 to disable TP" />
+        <div class="preset-row">
+          <button type="button" class="btn-preset mono" data-tp-pct="1">+1%</button>
+          <button type="button" class="btn-preset mono" data-tp-pct="2">+2%</button>
+          <button type="button" class="btn-preset mono" data-tp-pct="3">+3%</button>
+          <button type="button" class="btn-preset mono" data-tp-pct="5">+5%</button>
+          <button type="button" class="btn-preset mono" data-tp-pct="0">Clear TP</button>
+        </div>
+      </div>
+      <div class="modal-field">
+        <label class="text-red"><span>🛑 Stop Loss Price ($)</span><span id="tpslEstLoss" class="mono">--</span></label>
+        <input id="tpslSlInput" type="number" step="any" class="modal-input mono" placeholder="Leave blank or 0 to disable SL" />
+        <div class="preset-row">
+          <button type="button" class="btn-preset mono" data-sl-preset="BE">Breakeven</button>
+          <button type="button" class="btn-preset mono" data-sl-pct="0.5">-0.5%</button>
+          <button type="button" class="btn-preset mono" data-sl-pct="1">-1%</button>
+          <button type="button" class="btn-preset mono" data-sl-pct="2">-2%</button>
+          <button type="button" class="btn-preset mono" data-sl-pct="0">Clear SL</button>
+        </div>
+      </div>
+      <div class="modal-actions">
+        <button id="tpslCancelBtn" type="button" class="btn">Cancel</button>
+        <button id="tpslSaveBtn" type="button" class="btn btn-sim-on">💾 Save Manual TP / SL</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MANUAL ORDER WITH EXACT SL & TP MODAL -->
+  <div id="manualOrderModal" class="modal-backdrop">
+    <div class="modal-card">
+      <div class="modal-head">
+        <div class="modal-title mono">🎯 Manual Order (Exact SL &amp; TP)</div>
+        <button id="moCloseX" type="button" class="btn" style="padding:3px 8px;">✕</button>
+      </div>
+      <div class="manual-grid">
+        <div class="modal-field">
+          <label class="text-cyan">Coin</label>
+          <select id="moCoinSelect" class="modal-input mono"></select>
+        </div>
+        <div class="modal-field">
+          <label class="text-amber">Side</label>
+          <select id="moSideSelect" class="modal-input mono">
+            <option value="LONG">🟢 LONG (Buy)</option>
+            <option value="SHORT">🔴 SHORT (Sell)</option>
+          </select>
+        </div>
+      </div>
+      <div class="modal-meta mono" style="grid-template-columns: 1fr 1fr;">
+        <div><div class="text-dim" style="font-size:10px;">LIVE MARK PRICE</div><div id="moLivePrice" class="text-cyan">--</div></div>
+        <div><div class="text-dim" style="font-size:10px;">EST. NOTIONAL SIZE</div><div id="moNotional" class="text-amber">--</div></div>
+      </div>
+      <div class="manual-grid">
+        <div class="modal-field">
+          <label class="text-cyan">Margin ($)</label>
+          <input id="moMarginInput" type="number" step="5" min="5" class="modal-input mono" />
+        </div>
+        <div class="modal-field">
+          <label class="text-amber">Leverage (x)</label>
+          <input id="moLevInput" type="number" step="1" min="1" max="100" class="modal-input mono" />
+        </div>
+      </div>
+      <div class="manual-grid">
+        <div class="modal-field">
+          <label class="text-green">🎯 Manual TP Price ($)</label>
+          <input id="moTpPriceInput" type="number" step="any" class="modal-input mono" placeholder="Auto if blank" />
+        </div>
+        <div class="modal-field">
+          <label class="text-red">🛑 Manual SL Price ($)</label>
+          <input id="moSlPriceInput" type="number" step="any" class="modal-input mono" placeholder="Auto if blank" />
+        </div>
+      </div>
+      <div class="modal-actions">
+        <button id="moCancelBtn" type="button" class="btn">Cancel</button>
+        <button id="moSubmitBtn" type="button" class="btn btn-sim-on">🚀 Place Manual Trade</button>
+      </div>
+    </div>
+  </div>
+
   <div id="toastWrap" class="toast-wrap"></div>
 
   <script>
@@ -1724,6 +1924,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       let cfg = { timeframe: '15m', long_th: 30, short_th: 70, pullback_pct: 0.15, adx_th: 20, adx_filter: true, vwap_filter: true, funding_filter: true, scalp_alerts: true };
       let simCfg = { enabled: true, initial_balance: 1000, margin: 100, leverage: 5, tp_pct: 2.0, sl_pct: 1.0, max_positions: 3, trigger_mode: 'ALL', auto_reverse: true, tg_sim_alerts: false };
       let coins = [];
+      let simPositionsCache = [];
+      let editingPosId = null;
       let activeCoinSymbols = ['BTC', 'ETH', 'SOL'];
       let voiceEnabled = true;
       let userUnlockedAudio = false;
@@ -1909,6 +2111,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         document.getElementById('simWinLossSub').textContent = `${sim.wins}W / ${sim.losses}L (${sim.total_trades} Trades)`;
 
         const positions = sim.positions || [];
+        simPositionsCache = positions;
         const history = sim.history || [];
         document.getElementById('simOpenCount').textContent = positions.length;
         document.getElementById('tabOpenBadge').textContent = positions.length;
@@ -1933,14 +2136,18 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
               <td class="text-right mono">$${Number(p.margin).toFixed(0)} <span class="text-amber">×${p.leverage}</span></td>
               <td class="text-right mono text-muted">$${Number(p.notional).toLocaleString('en-US', {maximumFractionDigits:0})}</td>
               <td class="text-right mono" style="font-size:11px;">
-                <div class="text-green">TP: $${fmtP(p.tp_price)}</div>
-                <div class="text-red">SL: $${fmtP(p.sl_price)}</div>
+                <div class="text-green">TP: ${p.tp_price != null ? '$' + fmtP(p.tp_price) : '<span class="text-dim">OFF</span>'}</div>
+                <div class="text-red">SL: ${p.sl_price != null ? '$' + fmtP(p.sl_price) : '<span class="text-dim">OFF</span>'}</div>
+                ${p.tpsl_manual ? '<div class="text-purple" style="font-size:9px;">MANUAL</div>' : ''}
               </td>
               <td class="text-right mono ${pnlCls}" style="font-weight:800;">
                 <div>${fmtSignedMoney(p.unrealized_pnl)}</div>
                 <div style="font-size:11px;">(${fmtPct(p.roi_pct)})</div>
               </td>
-              <td class="text-center"><button type="button" class="btn btn-short" data-sim-close="${p.id}">Close</button></td>
+              <td class="text-center">
+                <button type="button" class="btn btn-tpsl" data-sim-tpsl="${p.id}">✏️ TP/SL</button>
+                <button type="button" class="btn btn-short" data-sim-close="${p.id}">Close</button>
+              </td>
             </tr>`;
           }).join('');
         }
@@ -2185,7 +2392,144 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         toast(d.ok ? 'Test sent to TG Bots!' : 'Error: ' + d.error, 'Telegram alert test completed');
       });
 
-      // Delegated clicks for Coin Delete, Manual Sim Open, Sim Close
+      // --- MANUAL TP / SL EDIT MODAL LOGIC ---
+      const tpslModal = document.getElementById('tpslModal');
+      const tpslTpInput = document.getElementById('tpslTpInput');
+      const tpslSlInput = document.getElementById('tpslSlInput');
+
+      function updateTpslEstimate() {
+        const p = simPositionsCache.find(x => x.id === editingPosId);
+        if (!p) return;
+        const tp = parseFloat(tpslTpInput.value);
+        const sl = parseFloat(tpslSlInput.value);
+        const estPnl = (targetPx) => {
+          if (isNaN(targetPx) || targetPx <= 0) return null;
+          const gross = p.side === 'LONG' ? (targetPx - p.entry) * p.qty : (p.entry - targetPx) * p.qty;
+          const roi = p.margin > 0 ? (gross / p.margin) * 100 : 0;
+          return `${fmtSignedMoney(gross)} (${fmtPct(roi)})`;
+        };
+        document.getElementById('tpslEstProfit').textContent = estPnl(tp) || 'OFF';
+        document.getElementById('tpslEstLoss').textContent = estPnl(sl) || 'OFF';
+      }
+
+      function openTpslModal(posId) {
+        const p = simPositionsCache.find(x => x.id === posId);
+        if (!p) return;
+        editingPosId = posId;
+        document.getElementById('tpslPairLabel').textContent = `${p.pair} (${p.side})`;
+        document.getElementById('tpslEntryMeta').innerHTML = `<span class="${p.side === 'LONG' ? 'text-green' : 'text-red'}">${p.side}</span> $${fmtP(p.entry)}`;
+        document.getElementById('tpslMarkMeta').textContent = '$' + fmtP(p.mark);
+        document.getElementById('tpslLiqMeta').textContent = '$' + fmtP(p.liq_price);
+        tpslTpInput.value = p.tp_price != null ? Number(p.tp_price.toFixed(p.entry < 1 ? 5 : 2)) : '';
+        tpslSlInput.value = p.sl_price != null ? Number(p.sl_price.toFixed(p.entry < 1 ? 5 : 2)) : '';
+        updateTpslEstimate();
+        tpslModal.classList.add('open');
+      }
+
+      function closeTpslModal() { tpslModal.classList.remove('open'); editingPosId = null; }
+      document.getElementById('tpslCloseX').addEventListener('click', closeTpslModal);
+      document.getElementById('tpslCancelBtn').addEventListener('click', closeTpslModal);
+      tpslTpInput.addEventListener('input', updateTpslEstimate);
+      tpslSlInput.addEventListener('input', updateTpslEstimate);
+
+      tpslModal.addEventListener('click', e => {
+        if (e.target === tpslModal) { closeTpslModal(); return; }
+        const p = simPositionsCache.find(x => x.id === editingPosId);
+        if (!p) return;
+        const dec = p.entry < 1 ? 5 : 2;
+        const tpBtn = e.target.closest('[data-tp-pct]');
+        if (tpBtn) {
+          const pct = parseFloat(tpBtn.dataset.tpPct);
+          if (pct === 0) tpslTpInput.value = '';
+          else {
+            const px = p.side === 'LONG' ? p.entry * (1 + pct / 100) : p.entry * (1 - pct / 100);
+            tpslTpInput.value = px.toFixed(dec);
+          }
+          updateTpslEstimate();
+        }
+        const slBtn = e.target.closest('[data-sl-pct]');
+        if (slBtn) {
+          const pct = parseFloat(slBtn.dataset.slPct);
+          if (pct === 0) tpslSlInput.value = '';
+          else {
+            const px = p.side === 'LONG' ? p.entry * (1 - pct / 100) : p.entry * (1 + pct / 100);
+            tpslSlInput.value = px.toFixed(dec);
+          }
+          updateTpslEstimate();
+        }
+        const beBtn = e.target.closest('[data-sl-preset="BE"]');
+        if (beBtn) {
+          tpslSlInput.value = p.entry.toFixed(dec);
+          updateTpslEstimate();
+        }
+      });
+
+      document.getElementById('tpslSaveBtn').addEventListener('click', async () => {
+        if (!editingPosId) return;
+        const tpVal = tpslTpInput.value.trim() === '' ? 0 : parseFloat(tpslTpInput.value);
+        const slVal = tpslSlInput.value.trim() === '' ? 0 : parseFloat(tpslSlInput.value);
+        const r = await fetch('/api/sim/tpsl', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: editingPosId, tp_price: tpVal, sl_price: slVal })
+        });
+        const d = await r.json();
+        if (d.ok) { toast('✅ Manual TP / SL updated!'); closeTpslModal(); poll(); }
+        else toast('❌ ' + (d.error || 'Invalid TP / SL'));
+      });
+
+      // --- MANUAL ORDER (EXACT SL & TP) MODAL LOGIC ---
+      const moModal = document.getElementById('manualOrderModal');
+      const moCoinSel = document.getElementById('moCoinSelect');
+      const moSideSel = document.getElementById('moSideSelect');
+      const moMarginIn = document.getElementById('moMarginInput');
+      const moLevIn = document.getElementById('moLevInput');
+      const moTpIn = document.getElementById('moTpPriceInput');
+      const moSlIn = document.getElementById('moSlPriceInput');
+
+      function refreshMoPreview() {
+        const c = coins.find(x => x.coin === moCoinSel.value);
+        document.getElementById('moLivePrice').textContent = c && c.price ? '$' + fmtP(c.price) : '--';
+        const m = parseFloat(moMarginIn.value) || 0;
+        const l = parseFloat(moLevIn.value) || 1;
+        document.getElementById('moNotional').textContent = fmtMoney(m * l);
+      }
+
+      document.getElementById('simManualOrderBtn').addEventListener('click', () => {
+        moCoinSel.innerHTML = coins.map(c => `<option value="${c.coin}">${c.pair}</option>`).join('');
+        moMarginIn.value = simCfg.margin || 100;
+        moLevIn.value = simCfg.leverage || 5;
+        moTpIn.value = '';
+        moSlIn.value = '';
+        refreshMoPreview();
+        moModal.classList.add('open');
+      });
+      function closeMoModal() { moModal.classList.remove('open'); }
+      document.getElementById('moCloseX').addEventListener('click', closeMoModal);
+      document.getElementById('moCancelBtn').addEventListener('click', closeMoModal);
+      moModal.addEventListener('click', e => { if (e.target === moModal) closeMoModal(); });
+      moCoinSel.addEventListener('change', refreshMoPreview);
+      moMarginIn.addEventListener('input', refreshMoPreview);
+      moLevIn.addEventListener('input', refreshMoPreview);
+
+      document.getElementById('moSubmitBtn').addEventListener('click', async () => {
+        const payload = {
+          coin: moCoinSel.value,
+          side: moSideSel.value,
+          margin: parseFloat(moMarginIn.value) || simCfg.margin,
+          leverage: parseFloat(moLevIn.value) || simCfg.leverage,
+          tp_price: moTpIn.value.trim() !== '' ? parseFloat(moTpIn.value) : null,
+          sl_price: moSlIn.value.trim() !== '' ? parseFloat(moSlIn.value) : null,
+        };
+        const r = await fetch('/api/sim/open', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+        const d = await r.json();
+        if (d.ok) { toast(`🚀 Opened ${payload.side} ${payload.coin}USDT`); closeMoModal(); poll(); }
+        else toast('❌ ' + (d.error || 'Could not open order'));
+      });
+
+      // Delegated clicks for Coin Delete, Manual Sim Open, Edit TP/SL, Sim Close
       document.addEventListener('click', async e => {
         const delBtn = e.target.closest('[data-del-c]');
         if (delBtn) { removeCustomCoin(delBtn.dataset.delC); return; }
@@ -2205,6 +2549,9 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           poll();
           return;
         }
+
+        const tpslBtn = e.target.closest('[data-sim-tpsl]');
+        if (tpslBtn) { openTpslModal(tpslBtn.dataset.simTpsl); return; }
 
         const closeBtn = e.target.closest('[data-sim-close]');
         if (closeBtn) {
@@ -2492,7 +2839,17 @@ class WebTerminalHandler(BaseHTTPRequestHandler):
                 custom_leverage=body.get("leverage"),
                 custom_tp_pct=body.get("tp_pct"),
                 custom_sl_pct=body.get("sl_pct"),
+                custom_tp_price=float(body["tp_price"]) if body.get("tp_price") not in (None, "") else None,
+                custom_sl_price=float(body["sl_price"]) if body.get("sl_price") not in (None, "") else None,
             )
+            self._send_json({"ok": ok, "error": None if ok else msg, "position": pos}, status=200 if ok else 400)
+            return
+
+        if path == "/api/sim/tpsl":
+            pid = str(body.get("id", "")).strip()
+            tp_val = body.get("tp_price", None)
+            sl_val = body.get("sl_price", None)
+            ok, msg, pos = update_sim_position_tpsl(pid, tp_price=tp_val, sl_price=sl_val)
             self._send_json({"ok": ok, "error": None if ok else msg, "position": pos}, status=200 if ok else 400)
             return
 
