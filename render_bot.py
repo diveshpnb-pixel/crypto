@@ -3,6 +3,7 @@
 Combined VWAP + 9/21 EMA + 14-RSI + Traditional Pivot Scalping Terminal (`render_bot.py`)
 ------------------------------------------------------------------------------------
 - Starts with 3 Core Coins (BTC, ETH, SOL) + Custom Search & Type Coin Manager
+- Click any coin row to open a live TradingView Chart Modal + Pivot/EMA/RSI strip
 - Strict 15m Pullback + Closed-Candle Momentum / Rejection Confirmation
 - Traditional (Floor) Pivot Points (P, R1-R3, S1-S3) from Previous UTC Day
 - High-Contrast Transformers-Style Live Wave Background + Transparent Rows/Columns
@@ -139,7 +140,7 @@ RSI_PERIOD = 14
 IST = timezone(timedelta(hours=5, minutes=30))
 
 SESSION = requests.Session()
-SESSION.headers.update({"User-Agent": "JARVIS-Strict-15m-Bot/2.5"})
+SESSION.headers.update({"User-Agent": "JARVIS-Strict-15m-Bot/2.6"})
 
 STATE_LOCK = threading.Lock()
 RESCAN_EVENT = threading.Event()
@@ -1009,7 +1010,7 @@ def scanner_worker():
 
 
 # =============================================================================
-# 7. EMBEDDED HTML DASHBOARD (3 DEFAULT COINS + PIVOTS + CUSTOM SEARCH & TYPE)
+# 7. EMBEDDED HTML DASHBOARD (CLICK COIN FOR LIVE CHART MODAL)
 # =============================================================================
 DASHBOARD_HTML = r"""<!DOCTYPE html>
 <html lang="en">
@@ -1095,14 +1096,24 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     thead, thead tr, thead th { background: transparent !important; border-bottom: 1px solid rgba(103, 232, 249, 0.28); color: #a5f3fc; }
     thead th { padding: 11px 12px; font-size: 11px; font-weight: 700; text-transform: uppercase; }
     tbody, tbody tr, tbody td { background: transparent !important; }
-    tbody tr { border-bottom: 1px solid rgba(103, 232, 249, 0.14); }
+    tbody tr { border-bottom: 1px solid rgba(103, 232, 249, 0.14); cursor: pointer; transition: background 0.15s ease; }
+    tbody tr:hover, tbody tr:hover td { background: rgba(6, 182, 212, 0.14) !important; }
     tbody td { padding: 10px 12px; vertical-align: middle; text-shadow: 0 1px 7px rgba(0, 0, 0, 0.9); }
+    .coin-link { color: var(--cyan-light); text-decoration: underline; text-decoration-style: dotted; text-underline-offset: 3px; }
     .badge { display: inline-block; padding: 3px 8px; border-radius: 6px; font-size: 11px; font-weight: 700; border: 1px solid transparent; background: transparent; }
     .badge-long { background: rgba(16, 185, 129, 0.14); color: #34d399; border-color: var(--green-border); }
     .badge-short { background: rgba(244, 63, 94, 0.14); color: #fb7185; border-color: var(--red-border); }
     .badge-wait { background: rgba(245, 158, 11, 0.14); color: #fcd34d; border-color: var(--amber-border); }
     .badge-cyan { background: rgba(6, 182, 212, 0.14); color: var(--cyan-light); border-color: var(--cyan-border); }
     .badge-neutral { background: rgba(15, 23, 42, 0.2); color: #e2e8f0; border-color: rgba(148, 163, 184, 0.35); }
+    .modal-backdrop { display: none; position: fixed; inset: 0; z-index: 120; background: rgba(2, 7, 18, 0.82); backdrop-filter: blur(6px); align-items: center; justify-content: center; padding: 16px; }
+    .modal-backdrop.open { display: flex; }
+    .modal-box { width: 100%; max-width: 1280px; background: rgba(4, 14, 28, 0.97); border: 1px solid var(--border-light); border-radius: 14px; overflow: hidden; box-shadow: 0 24px 64px rgba(0, 0, 0, 0.85); }
+    .modal-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 16px; border-bottom: 1px solid var(--border); }
+    .modal-stats { display: flex; flex-wrap: wrap; gap: 8px; padding: 10px 16px; border-bottom: 1px solid rgba(56, 189, 248, 0.16); font-size: 12px; }
+    .stat-chip { padding: 4px 9px; border-radius: 7px; border: 1px solid var(--border); background: rgba(6, 18, 36, 0.72); }
+    .modal-chart-wrap { width: 100%; height: 68vh; min-height: 420px; background: #020712; }
+    .modal-chart-wrap iframe { width: 100%; height: 100%; border: 0; display: block; }
     .toast-wrap { position: fixed; bottom: 16px; right: 16px; z-index: 60; display: flex; flex-direction: column; gap: 8px; }
     .toast { padding: 10px 14px; border-radius: 10px; font-size: 12px; font-weight: 600; background: rgba(6, 15, 30, 0.78); border: 1px solid var(--border-light); color: var(--text-main); }
   </style>
@@ -1118,9 +1129,9 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             <div class="brand-title">
               <span>Strict 15m VWAP + Pivots + 9/21 EMA + 14-RSI Terminal</span>
               <span id="headerTfBadge" class="pill pill-tf mono">15M</span>
-              <span id="headerCoinCountBadge" class="pill pill-cloud mono">3 COINS • CUSTOM SEARCH</span>
+              <span id="headerCoinCountBadge" class="pill pill-cloud mono">3 COINS • CLICK FOR CHART</span>
             </div>
-            <div class="brand-sub">Session VWAP (UTC) + Traditional Daily Pivots + 9/21 EMA (±0.15%) + Wilder's 14-RSI + AI Voice Alerts</div>
+            <div class="brand-sub">Click any coin row for Live Chart • Session VWAP (UTC) + Traditional Pivots + 9/21 EMA + Wilder's 14-RSI</div>
           </div>
         </div>
         <div class="live-bar">
@@ -1170,6 +1181,26 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     </section>
     <div class="card"><div class="table-wrap"><table><thead><tr><th>Rank</th><th>Pair</th><th class="text-right">Mark Price</th><th class="text-right">Session VWAP (UTC)</th><th class="text-right">Pivot (P / R1 / S1)</th><th class="text-right">9 / 21 EMA</th><th class="text-right">14-RSI</th><th class="text-center">Strict Scalp Setup</th><th class="text-center">Candle Check</th><th class="text-center">RSI Signal</th><th class="text-right">Target ±6.28%</th><th class="text-right">Hard SL ±2.0%</th><th class="text-center">Trade Log</th></tr></thead><tbody id="screenerTbody"><tr><td colspan="13" style="padding:28px;text-align:center;">Connecting to live feed...</td></tr></tbody></table></div></div>
   </main>
+
+  <div id="chartModal" class="modal-backdrop" role="dialog" aria-modal="true">
+    <div class="modal-box">
+      <div class="modal-head">
+        <div>
+          <strong id="chartModalTitle" class="mono text-cyan" style="font-size:16px;">BTCUSDT</strong>
+          <span id="chartModalSub" class="text-muted" style="margin-left:8px;font-size:12px;">Live Chart</span>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;">
+          <a id="chartExternalLink" href="#" target="_blank" rel="noopener" class="btn">TradingView ↗</a>
+          <button id="closeChartModalBtn" type="button" class="btn btn-short">✕ Close</button>
+        </div>
+      </div>
+      <div id="chartModalStats" class="modal-stats mono"></div>
+      <div class="modal-chart-wrap">
+        <iframe id="chartIframe" title="TradingView Chart" allowfullscreen></iframe>
+      </div>
+    </div>
+  </div>
+
   <div id="toastWrap" class="toast-wrap"></div>
   <script>
     (() => {
@@ -1190,9 +1221,11 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const DEFAULT_SYMS = new Set(['BTC', 'ETH', 'SOL']);
       const WAVE_MODES = ['HIGH', 'MED', 'LOW'];
       const LIGHT_MODES = ['HIGH', 'MED', 'LOW'];
+      const TV_INTERVAL = { '5m': '5', '15m': '15', '1h': '60' };
       let cfg = { timeframe: '15m', long_th: 35, short_th: 70, pullback_pct: 0.15, vwap_filter: true, funding_filter: true, pivot_filter: false, scalp_alerts: true };
       let coins = [];
       let activeCoinSymbols = ['BTC', 'ETH', 'SOL'];
+      let modalCoinSym = null;
       let voiceEnabled = true;
       let userUnlockedAudio = false;
       let waveDensityIdx = 0;
@@ -1201,6 +1234,59 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
       const fmtP = v => v == null ? '--' : v.toLocaleString('en-US', { minimumFractionDigits: Math.abs(v) < 1 ? 4 : 2, maximumFractionDigits: Math.abs(v) < 1 ? 4 : 2 });
       const fmtPct = v => v == null ? '--' : (v > 0 ? '+' : '') + v.toFixed(2) + '%';
+
+      function renderChartStats(c) {
+        const piv = c.pivots || {};
+        document.getElementById('chartModalStats').innerHTML = `
+          <span class="stat-chip">Mark: <strong class="text-cyan">$${fmtP(c.price)}</strong></span>
+          <span class="stat-chip">VWAP: <strong class="${c.vwapDiffPct >= 0 ? 'text-green' : 'text-red'}">$${fmtP(c.vwap)} (${fmtPct(c.vwapDiffPct)})</strong></span>
+          <span class="stat-chip">EMA 9/21: <strong>$${fmtP(c.ema9)} / $${fmtP(c.ema21)}</strong></span>
+          <span class="stat-chip">RSI(14): <strong>${c.rsi != null ? c.rsi.toFixed(2) : '--'}</strong></span>
+          <span class="stat-chip">P: <strong class="text-cyan">$${fmtP(piv.p)}</strong></span>
+          <span class="stat-chip">R1/R2/R3: <strong class="text-red">$${fmtP(piv.r1)} / $${fmtP(piv.r2)} / $${fmtP(piv.r3)}</strong></span>
+          <span class="stat-chip">S1/S2/S3: <strong class="text-green">$${fmtP(piv.s1)} / $${fmtP(piv.s2)} / $${fmtP(piv.s3)}</strong></span>
+        `;
+      }
+
+      function openCoinChart(sym) {
+        const c = coins.find(x => x.coin === sym);
+        if (!c) return;
+        modalCoinSym = sym;
+        const interval = TV_INTERVAL[cfg.timeframe] || '15';
+        const tvSym = `BINANCE:${c.pair}`;
+        document.getElementById('chartModalTitle').textContent = `${c.pair} (${cfg.timeframe.toUpperCase()})`;
+        document.getElementById('chartModalSub').textContent = `${c.name} • Zone: ${c.pivotZone || 'N/A'}`;
+        document.getElementById('chartExternalLink').href = `https://www.tradingview.com/chart/?symbol=${encodeURIComponent(tvSym)}&interval=${interval}`;
+        renderChartStats(c);
+
+        const embedCfg = encodeURIComponent(JSON.stringify({
+          autosize: true,
+          symbol: tvSym,
+          interval,
+          timezone: 'Asia/Kolkata',
+          theme: 'dark',
+          style: '1',
+          locale: 'en',
+          enable_publishing: false,
+          hide_side_toolbar: false,
+          allow_symbol_change: true,
+          studies: ['VWAP@tv-basicstudies', 'MASimple@tv-basicstudies', 'RSI@tv-basicstudies'],
+          backgroundColor: 'rgba(2, 7, 18, 1)',
+          gridColor: 'rgba(56, 189, 248, 0.08)',
+        }));
+        document.getElementById('chartIframe').src = `https://s.tradingview.com/widgetembed/?frameElementId=tv_modal&symbol=${encodeURIComponent(tvSym)}&interval=${interval}&hidesidetoolbar=0&symboledit=1&saveimage=0&toolbarbg=040e1c&theme=dark&style=1&timezone=Asia%2FKolkata&studies_overrides=%7B%7D&utm_source=render_bot&utm_medium=widget_new&utm_campaign=chart#${embedCfg}`;
+        document.getElementById('chartModal').classList.add('open');
+      }
+
+      function closeCoinChart() {
+        modalCoinSym = null;
+        document.getElementById('chartModal').classList.remove('open');
+        document.getElementById('chartIframe').src = 'about:blank';
+      }
+
+      document.getElementById('closeChartModalBtn').addEventListener('click', closeCoinChart);
+      document.getElementById('chartModal').addEventListener('click', e => { if (e.target.id === 'chartModal') closeCoinChart(); });
+      document.addEventListener('keydown', e => { if (e.key === 'Escape' && modalCoinSym) closeCoinChart(); });
 
       function speakAiAlert(text) {
         if (!voiceEnabled || !userUnlockedAudio) return;
@@ -1263,7 +1349,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       async function removeCustomCoin(sym) {
         const r = await fetch('/api/coins', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'remove', symbol: sym }) });
         const d = await r.json();
-        if (d.ok) { toast(`Removed ${sym}USDT`); await poll(); }
+        if (d.ok) { if (modalCoinSym === sym) closeCoinChart(); toast(`Removed ${sym}USDT`); await poll(); }
       }
 
       searchInput.addEventListener('focus', () => renderSuggestions(searchInput.value));
@@ -1285,12 +1371,13 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           if (Array.isArray(d.active_coins)) {
             activeCoinSymbols = d.active_coins.map(x => x.coin);
             const cnt = activeCoinSymbols.length;
-            document.getElementById('headerCoinCountBadge').textContent = `${cnt} ${cnt === 1 ? 'COIN' : 'COINS'} • CUSTOM SEARCH`;
+            document.getElementById('headerCoinCountBadge').textContent = `${cnt} ${cnt === 1 ? 'COIN' : 'COINS'} • CLICK FOR CHART`;
             document.getElementById('kpiScalpTotal').textContent = `/ ${cnt}`;
             document.getElementById('kpiLongTotal').textContent = `/ ${cnt}`;
             document.getElementById('kpiShortTotal').textContent = `/ ${cnt}`;
           }
           if (d.config) {
+            const prevTf = cfg.timeframe;
             cfg = d.config;
             const pb = Number(cfg.pullback_pct ?? 0.15);
             document.getElementById('headerTfBadge').textContent = cfg.timeframe.toUpperCase();
@@ -1304,6 +1391,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             pivotBtn.classList.toggle('active', !!cfg.pivot_filter);
             document.getElementById('pivotFilterLabel').textContent = `📍 Pivot Filter: ${cfg.pivot_filter ? 'ON' : 'OFF'}`;
             document.getElementById('scalpAlertLabel').textContent = `🎯 Strict TG: ${cfg.scalp_alerts ? 'ON' : 'OFF'}`;
+            if (modalCoinSym && prevTf !== cfg.timeframe) openCoinChart(modalCoinSym);
           }
           if (Array.isArray(d.alert_history) && d.alert_history.length > 0) {
             const latest = d.alert_history[0];
@@ -1319,6 +1407,10 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           }
           if (Array.isArray(d.coins)) {
             coins = d.coins;
+            if (modalCoinSym) {
+              const activeRow = coins.find(x => x.coin === modalCoinSym);
+              if (activeRow) renderChartStats(activeRow);
+            }
             const valid = coins.filter(c => c.rsi != null);
             const scalpHits = valid.filter(c => c.scalpCode === 'SCALP_LONG' || c.scalpCode === 'SCALP_SHORT');
             document.getElementById('kpiScalpCount').textContent = scalpHits.length;
@@ -1348,9 +1440,9 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
                 ? `<div class="text-cyan">$${fmtP(piv.p)} <span class="badge badge-neutral" style="padding:1px 5px;font-size:10px;">${c.pivotZone || ''}</span></div><div style="font-size:11px;"><span class="text-red">R1 $${fmtP(piv.r1)}</span> <span class="text-dim">/</span> <span class="text-green">S1 $${fmtP(piv.s1)}</span></div>`
                 : `<span class="text-dim">--</span>`;
               const delBtn = (!DEFAULT_SYMS.has(c.coin) && coins.length > 1) ? `<button type="button" class="btn btn-del-coin" data-del-c="${c.coin}">×</button>` : '';
-              return `<tr>
+              return `<tr data-open-chart="${c.coin}" title="Click to open ${c.pair} live chart">
                 <td class="mono text-dim">#${c.sr}</td>
-                <td><strong class="mono">${c.pair}</strong>${delBtn}<div class="text-muted" style="font-size:11px;">${c.name}</div></td>
+                <td><strong class="mono coin-link">${c.pair}</strong>${delBtn}<div class="text-muted" style="font-size:11px;">${c.name}</div></td>
                 <td class="text-right mono" style="font-weight:700;">$${fmtP(c.price)}</td>
                 <td class="text-right mono ${c.vwapDiffPct >= 0 ? 'text-green' : 'text-red'}">$${fmtP(c.vwap)} (${fmtPct(c.vwapDiffPct)})</td>
                 <td class="text-right mono">${pivHtml}</td>
@@ -1416,7 +1508,10 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           trades.push({ id: 'ft_' + Date.now(), coin: c.coin, side: b.dataset.addS, mode: 'single', entry: c.price, margin: 100, lev: 5, rsi: c.rsi });
           localStorage.setItem(STORAGE_TRADES, JSON.stringify(trades));
           toast(`Added ${b.dataset.addS} ${c.pair} ($100 • 5x)`);
+          return;
         }
+        const row = e.target.closest('tr[data-open-chart]');
+        if (row) openCoinChart(row.dataset.openChart);
       });
 
       (function initTransformersWaveBg() {
