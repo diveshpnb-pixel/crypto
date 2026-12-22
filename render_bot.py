@@ -51,6 +51,9 @@ SIM_CONFIG = {
     "leverage": float(os.getenv("SIM_LEVERAGE", "5")),
     "tp_pct": float(os.getenv("SIM_TP_PCT", "2.0")),
     "sl_pct": float(os.getenv("SIM_SL_PCT", "1.0")),
+    "tsl_enabled": os.getenv("SIM_TSL_ENABLED", "true").strip().lower() in ("1", "true", "yes", "on"),
+    "tsl_activation_pct": float(os.getenv("SIM_TSL_ACTIVATION_PCT", "1.0")),
+    "tsl_trail_pct": float(os.getenv("SIM_TSL_TRAIL_PCT", "0.8")),
     "max_positions": int(os.getenv("SIM_MAX_POSITIONS", "3")),
     "max_same_dir": int(os.getenv("SIM_MAX_SAME_DIR", "2")),
     "max_daily_loss_pct": float(os.getenv("SIM_MAX_DAILY_LOSS_PCT", "5.0")),
@@ -636,6 +639,8 @@ def open_sim_position(
             "tp_price": tp_price,
             "sl_price": sl_price,
             "tpsl_manual": tpsl_manual,
+            "tsl_active": False,
+            "tsl_peak_price": entry_price,
             "liq_price": liq_price,
             "unrealized_pnl": 0.0,
             "roi_pct": 0.0,
@@ -802,22 +807,52 @@ def process_sim_tick(scanned_rows: list[dict]):
             pos["unrealized_pnl"] = round(gross, 4)
             pos["roi_pct"] = round(roi, 2)
 
+            # Auto Trailing Stop Loss (TSL) engine
+            entry_px = pos["entry"]
+            if pos["side"] == "LONG":
+                peak_px = max(float(pos.get("tsl_peak_price") or entry_px), px)
+                pos["tsl_peak_price"] = peak_px
+                if scfg.get("tsl_enabled") and float(scfg.get("tsl_trail_pct", 0.0)) > 0:
+                    move_pct = ((peak_px - entry_px) / entry_px) * 100.0 if entry_px > 0 else 0.0
+                    act_pct = float(scfg.get("tsl_activation_pct", 1.0))
+                    trail_pct = float(scfg.get("tsl_trail_pct", 0.8))
+                    if move_pct >= act_pct:
+                        pos["tsl_active"] = True
+                        cand_sl = peak_px * (1.0 - trail_pct / 100.0)
+                        if pos.get("sl_price") is None or cand_sl > float(pos["sl_price"]):
+                            pos["sl_price"] = cand_sl
+                            pos["sl_pct"] = round(((entry_px - cand_sl) / entry_px) * 100.0, 2)
+            else:
+                trough_px = min(float(pos.get("tsl_peak_price") or entry_px), px)
+                pos["tsl_peak_price"] = trough_px
+                if scfg.get("tsl_enabled") and float(scfg.get("tsl_trail_pct", 0.0)) > 0:
+                    move_pct = ((entry_px - trough_px) / entry_px) * 100.0 if entry_px > 0 else 0.0
+                    act_pct = float(scfg.get("tsl_activation_pct", 1.0))
+                    trail_pct = float(scfg.get("tsl_trail_pct", 0.8))
+                    if move_pct >= act_pct:
+                        pos["tsl_active"] = True
+                        cand_sl = trough_px * (1.0 + trail_pct / 100.0)
+                        if pos.get("sl_price") is None or cand_sl < float(pos["sl_price"]):
+                            pos["sl_price"] = cand_sl
+                            pos["sl_pct"] = round(((cand_sl - entry_px) / entry_px) * 100.0, 2)
+
             tp_px = pos.get("tp_price")
             sl_px = pos.get("sl_price")
+            sl_reason = "TSL HIT" if pos.get("tsl_active") else "SL HIT"
             if pos["side"] == "LONG":
                 if px <= pos["liq_price"]:
                     to_close.append((pos["id"], px, "LIQUIDATED"))
                 elif tp_px is not None and px >= tp_px:
                     to_close.append((pos["id"], px, "TP HIT"))
                 elif sl_px is not None and px <= sl_px:
-                    to_close.append((pos["id"], px, "SL HIT"))
+                    to_close.append((pos["id"], px, sl_reason))
             else:
                 if px >= pos["liq_price"]:
                     to_close.append((pos["id"], px, "LIQUIDATED"))
                 elif tp_px is not None and px <= tp_px:
                     to_close.append((pos["id"], px, "TP HIT"))
                 elif sl_px is not None and px >= sl_px:
-                    to_close.append((pos["id"], px, "SL HIT"))
+                    to_close.append((pos["id"], px, sl_reason))
         _update_drawdown_locked()
         halt_msg = _sync_daily_guard_locked()
         is_halted = bool(SIM_STATE.get("daily_loss_halted"))
@@ -1895,6 +1930,9 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         <div class="control-group"><label for="simLevInput" class="text-amber">Leverage (x)</label><input id="simLevInput" type="number" min="1" max="100" step="1" value="5" class="mono text-amber" /></div>
         <div class="control-group"><label for="simTpInput" class="text-green">TP (%)</label><input id="simTpInput" type="number" min="0.2" max="50" step="0.1" value="2.0" class="mono text-green" /></div>
         <div class="control-group"><label for="simSlInput" class="text-red">SL (%)</label><input id="simSlInput" type="number" min="0.2" max="50" step="0.1" value="1.0" class="mono text-red" /></div>
+        <button id="simTslToggleBtn" type="button" class="btn btn-sim-on" title="Auto Trailing Stop Loss"><span id="simTslToggleLabel">📈 TSL: ON</span></button>
+        <div class="control-group" title="Profit % required before Trailing SL activates"><label for="simTslActInput" class="text-cyan">TSL Act%</label><input id="simTslActInput" type="number" min="0" max="50" step="0.1" value="1.0" class="mono text-cyan" style="width:52px;" /></div>
+        <div class="control-group" title="Trailing distance % behind peak price"><label for="simTslTrailInput" class="text-amber">Trail%</label><input id="simTslTrailInput" type="number" min="0.1" max="25" step="0.1" value="0.8" class="mono text-amber" style="width:52px;" /></div>
         <div class="control-group"><label for="simMaxPosInput" class="text-purple">Max Pos</label><input id="simMaxPosInput" type="number" min="1" max="15" step="1" value="3" class="mono text-purple" style="width:48px;" /></div>
         <div class="control-group" title="Max open positions in same direction (0 = unlimited)"><label for="simMaxSameDirInput" class="text-cyan">Max/Side</label><input id="simMaxSameDirInput" type="number" min="0" max="15" step="1" value="2" class="mono text-cyan" style="width:48px;" /></div>
         <div class="control-group" title="Auto-pause AI for the day if daily loss hits this % of Start Balance (0 = OFF)"><label for="simMaxDailyLossInput" class="text-red">Daily Loss %</label><input id="simMaxDailyLossInput" type="number" min="0" max="100" step="0.5" value="5.0" class="mono text-red" style="width:54px;" /></div>
@@ -2072,7 +2110,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const LIGHT_MODES = ['HIGH', 'MED', 'LOW'];
 
       let cfg = { timeframe: '15m', long_th: 30, short_th: 70, pullback_pct: 0.15, adx_th: 20, adx_filter: true, vwap_filter: true, funding_filter: true, scalp_alerts: true };
-      let simCfg = { enabled: true, initial_balance: 1000, margin: 100, leverage: 5, tp_pct: 2.0, sl_pct: 1.0, max_positions: 3, max_same_dir: 2, max_daily_loss_pct: 5.0, trigger_mode: 'ALL', auto_reverse: true, tg_sim_alerts: false };
+      let simCfg = { enabled: true, initial_balance: 1000, margin: 100, leverage: 5, tp_pct: 2.0, sl_pct: 1.0, tsl_enabled: true, tsl_activation_pct: 1.0, tsl_trail_pct: 0.8, max_positions: 3, max_same_dir: 2, max_daily_loss_pct: 5.0, trigger_mode: 'ALL', auto_reverse: true, tg_sim_alerts: false };
       let coins = [];
       let simPositionsCache = [];
       let editingPosId = null;
@@ -2225,6 +2263,12 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           setVal('simLevInput', simCfg.leverage);
           setVal('simTpInput', simCfg.tp_pct);
           setVal('simSlInput', simCfg.sl_pct);
+          setVal('simTslActInput', simCfg.tsl_activation_pct ?? 1.0);
+          setVal('simTslTrailInput', simCfg.tsl_trail_pct ?? 0.8);
+          const tslOn = !!simCfg.tsl_enabled;
+          const tslBtn = document.getElementById('simTslToggleBtn');
+          tslBtn.className = `btn ${tslOn ? 'btn-sim-on' : 'btn-sim-off'}`;
+          document.getElementById('simTslToggleLabel').textContent = `📈 TSL: ${tslOn ? 'ON' : 'OFF'}`;
           setVal('simMaxPosInput', simCfg.max_positions);
           setVal('simMaxSameDirInput', simCfg.max_same_dir ?? 2);
           setVal('simMaxDailyLossInput', simCfg.max_daily_loss_pct ?? 5.0);
@@ -2337,6 +2381,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
               <td class="text-right mono" style="font-size:11px;">
                 <div class="text-green">TP: ${p.tp_price != null ? '$' + fmtP(p.tp_price) : '<span class="text-dim">OFF</span>'}</div>
                 <div class="text-red">SL: ${p.sl_price != null ? '$' + fmtP(p.sl_price) : '<span class="text-dim">OFF</span>'}</div>
+                ${p.tsl_active ? '<div class="text-cyan" style="font-size:9px;font-weight:700;">📈 TSL ACTIVE</div>' : (simCfg.tsl_enabled ? `<div class="text-dim" style="font-size:9px;">TSL @ +${simCfg.tsl_activation_pct}%</div>` : '')}
                 ${p.tpsl_manual ? '<div class="text-purple" style="font-size:9px;">MANUAL</div>' : ''}
               </td>
               <td class="text-right mono ${pnlCls}" style="font-weight:800;">
@@ -2359,7 +2404,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           histTbody.innerHTML = history.map(h => {
             const pnlCls = h.net_pnl >= 0 ? 'text-green' : 'text-red';
             const sideCls = h.side === 'LONG' ? 'badge-long' : 'badge-short';
-            const rsnCls = h.reason === 'TP HIT' ? 'badge-long' : (h.reason === 'SL HIT' || h.reason === 'LIQUIDATED') ? 'badge-short' : 'badge-wait';
+            const rsnCls = (h.reason === 'TP HIT' || (h.reason === 'TSL HIT' && h.net_pnl >= 0)) ? 'badge-long' : (h.reason === 'SL HIT' || h.reason === 'LIQUIDATED' || h.reason === 'TSL HIT') ? 'badge-short' : 'badge-wait';
             return `<tr>
               <td class="mono text-muted" style="font-size:11px;">${h.closed_at}</td>
               <td><strong class="mono">${h.pair}</strong></td>
@@ -2546,6 +2591,9 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       document.getElementById('simLevInput').addEventListener('change', e => pushSimCfg({ leverage: parseFloat(e.target.value) }));
       document.getElementById('simTpInput').addEventListener('change', e => pushSimCfg({ tp_pct: parseFloat(e.target.value) }));
       document.getElementById('simSlInput').addEventListener('change', e => pushSimCfg({ sl_pct: parseFloat(e.target.value) }));
+      document.getElementById('simTslToggleBtn').addEventListener('click', () => pushSimCfg({ tsl_enabled: !simCfg.tsl_enabled }));
+      document.getElementById('simTslActInput').addEventListener('change', e => pushSimCfg({ tsl_activation_pct: parseFloat(e.target.value) }));
+      document.getElementById('simTslTrailInput').addEventListener('change', e => pushSimCfg({ tsl_trail_pct: parseFloat(e.target.value) }));
       document.getElementById('simMaxPosInput').addEventListener('change', e => pushSimCfg({ max_positions: parseInt(e.target.value, 10) }));
       document.getElementById('simMaxSameDirInput').addEventListener('change', e => pushSimCfg({ max_same_dir: parseInt(e.target.value, 10) }));
       document.getElementById('simMaxDailyLossInput').addEventListener('change', e => pushSimCfg({ max_daily_loss_pct: parseFloat(e.target.value) }));
@@ -3011,6 +3059,16 @@ class WebTerminalHandler(BaseHTTPRequestHandler):
                     v = float(body["sl_pct"])
                     if 0.1 <= v <= 95.0:
                         SIM_CONFIG["sl_pct"] = round(v, 2)
+                if "tsl_enabled" in body:
+                    SIM_CONFIG["tsl_enabled"] = bool(body["tsl_enabled"])
+                if "tsl_activation_pct" in body:
+                    v = float(body["tsl_activation_pct"])
+                    if 0.0 <= v <= 100.0:
+                        SIM_CONFIG["tsl_activation_pct"] = round(v, 2)
+                if "tsl_trail_pct" in body:
+                    v = float(body["tsl_trail_pct"])
+                    if 0.1 <= v <= 50.0:
+                        SIM_CONFIG["tsl_trail_pct"] = round(v, 2)
                 if "max_positions" in body:
                     v = int(body["max_positions"])
                     if 1 <= v <= 20:
