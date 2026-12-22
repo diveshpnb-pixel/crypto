@@ -13,6 +13,8 @@ Combined VWAP + 9/21 EMA + 14-RSI + 14-ADX Scalping Terminal + Trade Dojo AI & B
 import os
 import re
 import sys
+import io
+import csv
 import json
 import time
 import hmac
@@ -44,6 +46,7 @@ CONFIG = {
     "adx_filter": os.getenv("ADX_FILTER_ENABLED", "true").strip().lower() in ("1", "true", "yes", "on"),
     "vwap_filter": os.getenv("VWAP_FILTER_ENABLED", "true").strip().lower() in ("1", "true", "yes", "on"),
     "funding_filter": os.getenv("FUNDING_FILTER_ENABLED", "true").strip().lower() in ("1", "true", "yes", "on"),
+    "htf_filter": os.getenv("HTF_FILTER_ENABLED", "true").strip().lower() in ("1", "true", "yes", "on"),
     "scalp_alerts": os.getenv("SCALP_ALERTS_ENABLED", "true").strip().lower() in ("1", "true", "yes", "on"),
     "cooldown_min": int(os.getenv("TG_COOLDOWN_MIN", "15")),
 }
@@ -88,6 +91,10 @@ SIM_CONFIG = {
     "tsl_enabled": os.getenv("SIM_TSL_ENABLED", "true").strip().lower() in ("1", "true", "yes", "on"),
     "tsl_activation_pct": float(os.getenv("SIM_TSL_ACTIVATION_PCT", "1.0")),
     "tsl_trail_pct": float(os.getenv("SIM_TSL_TRAIL_PCT", "0.8")),
+    "partial_tp_enabled": os.getenv("SIM_PARTIAL_TP_ENABLED", "true").strip().lower() in ("1", "true", "yes", "on"),
+    "partial_tp_pct": float(os.getenv("SIM_PARTIAL_TP_PCT", "1.0")),
+    "partial_close_ratio": float(os.getenv("SIM_PARTIAL_CLOSE_RATIO", "50.0")),
+    "native_tpsl": os.getenv("SIM_NATIVE_TPSL", "true").strip().lower() in ("1", "true", "yes", "on"),
     "max_positions": int(os.getenv("SIM_MAX_POSITIONS", "3")),
     "max_same_dir": int(os.getenv("SIM_MAX_SAME_DIR", "2")),
     "max_daily_loss_pct": float(os.getenv("SIM_MAX_DAILY_LOSS_PCT", "5.0")),
@@ -101,6 +108,7 @@ POLL_INTERVAL_SEC = float(os.getenv("POLL_INTERVAL_SEC", "2"))
 HISTORY_SYNC_SEC = int(os.getenv("HISTORY_SYNC_SEC", "30"))
 SEND_STARTUP_MSG = os.getenv("SEND_STARTUP_MSG", "true").strip().lower() in ("1", "true", "yes", "on")
 PORT = int(os.getenv("PORT", "10000"))
+STATE_FILE = os.getenv("STATE_FILE", "trade_dojo_state.json").strip() or "trade_dojo_state.json"
 
 # =============================================================================
 # 2. DEFAULT 3 FUTURES COINS & CUSTOM COIN CATALOG
@@ -234,6 +242,68 @@ SIM_STATE = {
     "seq": 0,
     "latest_event": None,
 }
+
+
+def save_persisted_state():
+    """Auto-saves CONFIG, SIM_CONFIG, and SIM_STATE to disk so restarts preserve history & stats."""
+    try:
+        with STATE_LOCK:
+            payload = {
+                "saved_at": datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST"),
+                "config": dict(CONFIG),
+                "sim_config": dict(SIM_CONFIG),
+                "sim_state": {
+                    "balance": SIM_STATE["balance"],
+                    "peak_equity": SIM_STATE["peak_equity"],
+                    "max_drawdown_pct": SIM_STATE["max_drawdown_pct"],
+                    "daily_date": SIM_STATE["daily_date"],
+                    "daily_realized_pnl": SIM_STATE["daily_realized_pnl"],
+                    "daily_loss_halted": SIM_STATE["daily_loss_halted"],
+                    "realized_pnl": SIM_STATE["realized_pnl"],
+                    "gross_profit": SIM_STATE["gross_profit"],
+                    "gross_loss": SIM_STATE["gross_loss"],
+                    "total_fees": SIM_STATE["total_fees"],
+                    "wins": SIM_STATE["wins"],
+                    "losses": SIM_STATE["losses"],
+                    "positions": list(SIM_STATE["positions"]),
+                    "history": list(SIM_STATE["history"])[:100],
+                    "seq": SIM_STATE["seq"],
+                },
+            }
+        tmp_path = STATE_FILE + ".tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(payload, f)
+        os.replace(tmp_path, STATE_FILE)
+    except Exception as exc:
+        print(f"[PERSIST SAVE ERR] {exc}")
+
+
+def load_persisted_state():
+    """Restores saved settings & Trade Dojo history on startup if STATE_FILE exists."""
+    if not os.path.exists(STATE_FILE):
+        return
+    try:
+        with open(STATE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        with STATE_LOCK:
+            if isinstance(data.get("config"), dict):
+                for k in CONFIG:
+                    if k in data["config"]:
+                        CONFIG[k] = data["config"][k]
+            if isinstance(data.get("sim_config"), dict):
+                for k in SIM_CONFIG:
+                    if k in data["sim_config"]:
+                        SIM_CONFIG[k] = data["sim_config"][k]
+            st = data.get("sim_state")
+            if isinstance(st, dict):
+                for k in ("balance", "peak_equity", "max_drawdown_pct", "daily_date", "daily_realized_pnl",
+                          "daily_loss_halted", "realized_pnl", "gross_profit", "gross_loss", "total_fees",
+                          "wins", "losses", "positions", "history", "seq"):
+                    if k in st:
+                        SIM_STATE[k] = st[k]
+        print(f"[PERSIST] Restored Trade Dojo state from {STATE_FILE} ({len(SIM_STATE['history'])} trades)")
+    except Exception as exc:
+        print(f"[PERSIST LOAD ERR] {exc}")
 
 
 # =============================================================================
@@ -484,6 +554,7 @@ def evaluate_closed_candle_confirmation(last_closed: dict, prev_closed: dict, la
 # 3B. BINANCE FUTURES TESTNET (DEMO) API CLIENT
 # =============================================================================
 DEMO_STEP_CACHE: dict[str, str] = {}
+DEMO_TICK_CACHE: dict[str, str] = {}
 DEMO_SESSION = requests.Session()
 DEMO_SESSION.headers.update({"User-Agent": "JARVIS-TradeDojo-BinanceDemo/9.0"})
 
@@ -549,9 +620,11 @@ def demo_load_step_sizes(force: bool = False) -> None:
             if not sym:
                 continue
             for flt in sym_obj.get("filters", []):
-                if flt.get("filterType") == "LOT_SIZE" and flt.get("stepSize"):
+                ftype = flt.get("filterType")
+                if ftype == "LOT_SIZE" and flt.get("stepSize"):
                     DEMO_STEP_CACHE[sym] = str(flt["stepSize"])
-                    break
+                elif ftype == "PRICE_FILTER" and flt.get("tickSize"):
+                    DEMO_TICK_CACHE[sym] = str(flt["tickSize"])
     except Exception:
         pass
 
@@ -646,6 +719,84 @@ def demo_place_market_order(symbol: str, side: str, raw_qty: float, price: float
         DEMO_STATUS["last_error"] = None
         DEMO_STATUS["last_sync"] = now_ist_str()
     return True, result, "OK"
+
+
+def demo_format_price(symbol: str, raw_price: float) -> str:
+    demo_load_step_sizes()
+    tick = DEMO_TICK_CACHE.get(symbol)
+    if not tick:
+        if raw_price >= 1000:
+            tick = "0.1"
+        elif raw_price >= 10:
+            tick = "0.01"
+        elif raw_price >= 1:
+            tick = "0.001"
+        else:
+            tick = "0.0001"
+    try:
+        d_px = Decimal(str(raw_price))
+        d_tick = Decimal(str(tick)).normalize()
+        rounded = (d_px / d_tick).to_integral_value(rounding=ROUND_DOWN) * d_tick
+        return format(rounded.normalize(), "f")
+    except Exception:
+        return f"{raw_price:.2f}"
+
+
+def demo_place_tpsl_order(symbol: str, close_side: str, order_type: str, stop_price: float) -> tuple[bool, str | None, str]:
+    """Places native TAKE_PROFIT_MARKET or STOP_MARKET order on Binance Futures Testnet."""
+    if not stop_price or stop_price <= 0:
+        return False, None, "Invalid stop price"
+    sp_str = demo_format_price(symbol, stop_price)
+    params = {
+        "symbol": symbol,
+        "side": close_side.upper(),
+        "type": order_type.upper(),
+        "stopPrice": sp_str,
+        "closePosition": "true",
+        "workingType": "MARK_PRICE",
+    }
+    ok, data, err = _demo_signed_request("POST", "/fapi/v1/order", params)
+    if not ok or not isinstance(data, dict):
+        return False, None, err
+    return True, str(data.get("orderId", "")), "OK"
+
+
+def demo_cancel_order(symbol: str, order_id: str | None) -> bool:
+    if not order_id:
+        return False
+    ok, _, _ = _demo_signed_request("DELETE", "/fapi/v1/order", {"symbol": symbol, "orderId": str(order_id)})
+    return ok
+
+
+def demo_sync_positions():
+    """Checks Binance Futures Testnet open positions; if closed externally on Binance, syncs dashboard."""
+    with STATE_LOCK:
+        if SIM_CONFIG.get("exec_mode") != "BINANCE_DEMO":
+            return
+        demo_positions = [dict(p) for p in SIM_STATE["positions"] if p.get("exec_mode") == "BINANCE_DEMO"]
+    if not demo_positions:
+        return
+
+    ok, data, err = _demo_signed_request("GET", "/fapi/v2/positionRisk")
+    if not ok or not isinstance(data, list):
+        return
+
+    live_amt_map = {}
+    live_mark_map = {}
+    for row in data:
+        sym = row.get("symbol")
+        if sym:
+            live_amt_map[sym] = abs(float(row.get("positionAmt") or 0.0))
+            mp = float(row.get("markPrice") or 0.0)
+            if mp > 0:
+                live_mark_map[sym] = mp
+
+    for p in demo_positions:
+        sym = p["pair"]
+        if sym in live_amt_map and live_amt_map[sym] == 0.0:
+            # Position was closed on Binance (native TP/SL or manual on Binance app)
+            exit_px = live_mark_map.get(sym) or p.get("mark") or p["entry"]
+            close_sim_position(p["id"], exit_price=exit_px, reason="BINANCE SYNC", skip_binance_order=True)
 
 
 # =============================================================================
@@ -846,6 +997,10 @@ def open_sim_position(
             "source": source,
             "exec_mode": exec_mode,
             "demo_order_id": demo_order_id,
+            "demo_tp_order_id": None,
+            "demo_sl_order_id": None,
+            "partial_booked": False,
+            "tsl_last_sync_ts": 0.0,
             "reason": reason or ("AI Auto Signal" if source == "AI" else "Manual Entry"),
             "entry": entry_price,
             "mark": entry_price,
@@ -880,7 +1035,27 @@ def open_sim_position(
             )
 
     if exec_mode == "BINANCE_DEMO":
+        if scfg.get("native_tpsl", True):
+            close_side = "SELL" if side == "LONG" else "BUY"
+            tp_oid, sl_oid = None, None
+            if tp_price:
+                ok_tp, oid_tp, _ = demo_place_tpsl_order(pair, close_side, "TAKE_PROFIT_MARKET", tp_price)
+                if ok_tp:
+                    tp_oid = oid_tp
+            if sl_price:
+                ok_sl, oid_sl, _ = demo_place_tpsl_order(pair, close_side, "STOP_MARKET", sl_price)
+                if ok_sl:
+                    sl_oid = oid_sl
+            with STATE_LOCK:
+                for p_ref in SIM_STATE["positions"]:
+                    if p_ref["id"] == pos["id"]:
+                        p_ref["demo_tp_order_id"] = tp_oid
+                        p_ref["demo_sl_order_id"] = sl_oid
+                        pos["demo_tp_order_id"] = tp_oid
+                        pos["demo_sl_order_id"] = sl_oid
+                        break
         threading.Thread(target=demo_test_connection, daemon=True).start()
+    save_persisted_state()
     if tg_msg:
         send_telegram(tg_msg)
     return True, "Opened", pos
@@ -929,10 +1104,34 @@ def update_sim_position_tpsl(pos_id: str, tp_price=None, sl_price=None) -> tuple
         pos["tpsl_manual"] = True
         updated = dict(pos)
 
+    if updated.get("exec_mode") == "BINANCE_DEMO" and SIM_CONFIG.get("native_tpsl", True):
+        close_side = "SELL" if updated["side"] == "LONG" else "BUY"
+        if updated.get("demo_tp_order_id"):
+            demo_cancel_order(updated["pair"], updated["demo_tp_order_id"])
+        if updated.get("demo_sl_order_id"):
+            demo_cancel_order(updated["pair"], updated["demo_sl_order_id"])
+        new_tp_oid, new_sl_oid = None, None
+        if updated.get("tp_price"):
+            ok_tp, oid_tp, _ = demo_place_tpsl_order(updated["pair"], close_side, "TAKE_PROFIT_MARKET", updated["tp_price"])
+            if ok_tp:
+                new_tp_oid = oid_tp
+        if updated.get("sl_price"):
+            ok_sl, oid_sl, _ = demo_place_tpsl_order(updated["pair"], close_side, "STOP_MARKET", updated["sl_price"])
+            if ok_sl:
+                new_sl_oid = oid_sl
+        with STATE_LOCK:
+            for p_ref in SIM_STATE["positions"]:
+                if p_ref["id"] == pos_id:
+                    p_ref["demo_tp_order_id"] = new_tp_oid
+                    p_ref["demo_sl_order_id"] = new_sl_oid
+                    updated["demo_tp_order_id"] = new_tp_oid
+                    updated["demo_sl_order_id"] = new_sl_oid
+                    break
+    save_persisted_state()
     return True, "TP/SL updated", updated
 
 
-def close_sim_position(pos_id: str, exit_price: float = None, reason: str = "MANUAL") -> tuple[bool, str, dict | None]:
+def close_sim_position(pos_id: str, exit_price: float = None, reason: str = "MANUAL", skip_binance_order: bool = False) -> tuple[bool, str, dict | None]:
     tg_msg = None
     with STATE_LOCK:
         idx = next((i for i, p in enumerate(SIM_STATE["positions"]) if p["id"] == pos_id), None)
@@ -942,6 +1141,12 @@ def close_sim_position(pos_id: str, exit_price: float = None, reason: str = "MAN
 
     px_override = exit_price
     if pos_peek.get("exec_mode") == "BINANCE_DEMO":
+        # Cancel any native TP/SL orders on Binance
+        if pos_peek.get("demo_tp_order_id"):
+            demo_cancel_order(pos_peek["pair"], pos_peek["demo_tp_order_id"])
+        if pos_peek.get("demo_sl_order_id"):
+            demo_cancel_order(pos_peek["pair"], pos_peek["demo_sl_order_id"])
+    if pos_peek.get("exec_mode") == "BINANCE_DEMO" and not skip_binance_order:
         close_side = "SELL" if pos_peek["side"] == "LONG" else "BUY"
         ok_dm, dm_res, dm_err = demo_place_market_order(
             pos_peek["pair"], close_side, float(pos_peek["qty"]),
@@ -1030,14 +1235,126 @@ def close_sim_position(pos_id: str, exit_price: float = None, reason: str = "MAN
         send_telegram(tg_msg)
     if pos_peek.get("exec_mode") == "BINANCE_DEMO":
         threading.Thread(target=demo_test_connection, daemon=True).start()
+    save_persisted_state()
     if halt_tg_msg:
         send_telegram(halt_tg_msg)
     return True, "Closed", closed_rec
 
 
+
+def book_partial_profit(pos_id: str, mark_price: float, ratio_pct: float = 50.0) -> bool:
+    """Books partial profit (e.g. 50% qty) and shifts remaining position SL to Breakeven (Entry)."""
+    ratio = max(0.1, min(0.9, float(ratio_pct) / 100.0))
+    with STATE_LOCK:
+        pos = next((p for p in SIM_STATE["positions"] if p["id"] == pos_id), None)
+        if not pos or pos.get("partial_booked"):
+            return False
+        pos_peek = dict(pos)
+
+    part_qty = pos_peek["qty"] * ratio
+    px_used = float(mark_price)
+    if pos_peek.get("exec_mode") == "BINANCE_DEMO":
+        close_side = "SELL" if pos_peek["side"] == "LONG" else "BUY"
+        ok_dm, dm_res, _ = demo_place_market_order(pos_peek["pair"], close_side, part_qty, px_used, reduce_only=True)
+        if ok_dm and dm_res:
+            px_used = dm_res["avg_price"]
+            part_qty = min(pos_peek["qty"] * 0.9, dm_res["exec_qty"])
+
+    tg_msg = None
+    with STATE_LOCK:
+        pos = next((p for p in SIM_STATE["positions"] if p["id"] == pos_id), None)
+        if not pos or pos.get("partial_booked"):
+            return False
+        fee_pct = float(SIM_CONFIG["fee_pct"])
+        part_margin = pos["margin"] * ratio
+        part_entry_fee = pos["entry_fee"] * ratio
+        gross = ((px_used - pos["entry"]) * part_qty) if pos["side"] == "LONG" else ((pos["entry"] - px_used) * part_qty)
+        exit_fee = (part_qty * px_used) * (fee_pct / 100.0)
+        net_pnl = gross - part_entry_fee - exit_fee
+        net_roi = (net_pnl / part_margin * 100.0) if part_margin > 0 else 0.0
+
+        # Reduce remaining position
+        pos["qty"] = max(0.0, pos["qty"] - part_qty)
+        pos["margin"] = round(max(0.0, pos["margin"] - part_margin), 2)
+        pos["notional"] = round(pos["qty"] * pos["entry"], 2)
+        pos["entry_fee"] = round(max(0.0, pos["entry_fee"] - part_entry_fee), 4)
+        pos["partial_booked"] = True
+
+        # Auto-Breakeven SL (move SL to entry price if better than current SL)
+        if pos["side"] == "LONG":
+            if pos.get("sl_price") is None or pos["entry"] > float(pos["sl_price"]):
+                pos["sl_price"] = pos["entry"]
+                pos["sl_pct"] = 0.0
+        else:
+            if pos.get("sl_price") is None or pos["entry"] < float(pos["sl_price"]):
+                pos["sl_price"] = pos["entry"]
+                pos["sl_pct"] = 0.0
+
+        # Credit wallet & stats
+        SIM_STATE["balance"] += max(0.0, part_margin + gross - exit_fee)
+        SIM_STATE["realized_pnl"] += net_pnl
+        SIM_STATE["daily_realized_pnl"] += net_pnl
+        SIM_STATE["total_fees"] += exit_fee
+        if net_pnl >= 0:
+            SIM_STATE["gross_profit"] += net_pnl
+        else:
+            SIM_STATE["gross_loss"] += abs(net_pnl)
+
+        rec = {
+            "id": pos["id"] + "_part",
+            "coin": pos["coin"],
+            "pair": pos["pair"],
+            "side": pos["side"],
+            "source": pos["source"],
+            "exec_mode": pos.get("exec_mode", "LOCAL"),
+            "entry": pos["entry"],
+            "exit": px_used,
+            "margin": round(part_margin, 2),
+            "leverage": pos["leverage"],
+            "notional": round(part_qty * pos["entry"], 2),
+            "gross_pnl": round(gross, 4),
+            "fees": round(part_entry_fee + exit_fee, 4),
+            "net_pnl": round(net_pnl, 4),
+            "roi_pct": round(net_roi, 2),
+            "reason": f"PARTIAL {int(round(ratio_pct))}% + BE",
+            "opened_at": pos["opened_at"],
+            "closed_at": now_ist_full(),
+        }
+        SIM_STATE["history"].insert(0, rec)
+        SIM_STATE["history"] = SIM_STATE["history"][:100]
+        _record_sim_event_locked("PARTIAL", pos["pair"], pos["side"], px_used, pnl=round(net_pnl, 2), reason=rec["reason"])
+        updated_sl = pos["sl_price"]
+        old_sl_oid = pos.get("demo_sl_order_id")
+        if SIM_CONFIG.get("tg_sim_alerts"):
+            tg_msg = (
+                f"✂️ <b>[PARTIAL {int(round(ratio_pct))}% BOOKED] {pos['side']} {pos['pair']}</b>\n"
+                f"💰 Booked: <b>{'+' if net_pnl >= 0 else ''}${net_pnl:.2f}</b> @ ${fmt_price(px_used)}\n"
+                f"🛡️ Remaining SL moved to <b>Breakeven (${fmt_price(updated_sl)})</b>\n⏰ {now_ist_str()}"
+            )
+
+    # Update Binance native SL to Breakeven
+    if pos_peek.get("exec_mode") == "BINANCE_DEMO" and SIM_CONFIG.get("native_tpsl", True) and updated_sl:
+        close_side = "SELL" if pos_peek["side"] == "LONG" else "BUY"
+        if old_sl_oid:
+            demo_cancel_order(pos_peek["pair"], old_sl_oid)
+        ok_sl, new_sl_oid, _ = demo_place_tpsl_order(pos_peek["pair"], close_side, "STOP_MARKET", updated_sl)
+        if ok_sl:
+            with STATE_LOCK:
+                for p_ref in SIM_STATE["positions"]:
+                    if p_ref["id"] == pos_id:
+                        p_ref["demo_sl_order_id"] = new_sl_oid
+                        break
+    save_persisted_state()
+    if tg_msg:
+        send_telegram(tg_msg)
+    return True
+
+
 def process_sim_tick(scanned_rows: list[dict]):
     price_map = {r["coin"]: r["price"] for r in scanned_rows if r.get("price") is not None}
     to_close = []
+    to_partial = []
+    tsl_sl_updates = []
 
     with STATE_LOCK:
         scfg = dict(SIM_CONFIG)
@@ -1063,8 +1380,12 @@ def process_sim_tick(scanned_rows: list[dict]):
                         pos["tsl_active"] = True
                         cand_sl = peak_px * (1.0 - trail_pct / 100.0)
                         if pos.get("sl_price") is None or cand_sl > float(pos["sl_price"]):
+                            prev_sl = float(pos.get("sl_price") or 0.0)
                             pos["sl_price"] = cand_sl
                             pos["sl_pct"] = round(((entry_px - cand_sl) / entry_px) * 100.0, 2)
+                            if pos.get("exec_mode") == "BINANCE_DEMO" and scfg.get("native_tpsl", True) and (time.time() - float(pos.get("tsl_last_sync_ts") or 0.0) >= 15.0) and abs(cand_sl - prev_sl) / entry_px >= 0.001:
+                                pos["tsl_last_sync_ts"] = time.time()
+                                tsl_sl_updates.append((pos["id"], pos["pair"], "SELL", cand_sl, pos.get("demo_sl_order_id")))
             else:
                 trough_px = min(float(pos.get("tsl_peak_price") or entry_px), px)
                 pos["tsl_peak_price"] = trough_px
@@ -1076,8 +1397,18 @@ def process_sim_tick(scanned_rows: list[dict]):
                         pos["tsl_active"] = True
                         cand_sl = trough_px * (1.0 + trail_pct / 100.0)
                         if pos.get("sl_price") is None or cand_sl < float(pos["sl_price"]):
+                            prev_sl = float(pos.get("sl_price") or 0.0)
                             pos["sl_price"] = cand_sl
                             pos["sl_pct"] = round(((cand_sl - entry_px) / entry_px) * 100.0, 2)
+                            if pos.get("exec_mode") == "BINANCE_DEMO" and scfg.get("native_tpsl", True) and (time.time() - float(pos.get("tsl_last_sync_ts") or 0.0) >= 15.0) and abs(cand_sl - prev_sl) / entry_px >= 0.001:
+                                pos["tsl_last_sync_ts"] = time.time()
+                                tsl_sl_updates.append((pos["id"], pos["pair"], "BUY", cand_sl, pos.get("demo_sl_order_id")))
+
+            # Partial Profit Booking check (e.g., 50% @ +1.0% + Auto-Breakeven)
+            if scfg.get("partial_tp_enabled") and not pos.get("partial_booked") and float(scfg.get("partial_tp_pct", 1.0)) > 0:
+                fav_move = (((px - entry_px) / entry_px) * 100.0) if pos["side"] == "LONG" else (((entry_px - px) / entry_px) * 100.0)
+                if fav_move >= float(scfg.get("partial_tp_pct", 1.0)):
+                    to_partial.append((pos["id"], px, float(scfg.get("partial_close_ratio", 50.0))))
 
             tp_px = pos.get("tp_price")
             sl_px = pos.get("sl_price")
@@ -1102,6 +1433,22 @@ def process_sim_tick(scanned_rows: list[dict]):
 
     if halt_msg:
         send_telegram(halt_msg)
+
+    for pid, px, ratio_pct in to_partial:
+        if not any(c_id == pid for c_id, _, _ in to_close):
+            book_partial_profit(pid, px, ratio_pct)
+
+    for pid, pair_s, c_side, new_sl, old_oid in tsl_sl_updates:
+        if not any(c_id == pid for c_id, _, _ in to_close):
+            if old_oid:
+                demo_cancel_order(pair_s, old_oid)
+            ok_sl, new_oid, _ = demo_place_tpsl_order(pair_s, c_side, "STOP_MARKET", new_sl)
+            if ok_sl:
+                with STATE_LOCK:
+                    for p_ref in SIM_STATE["positions"]:
+                        if p_ref["id"] == pid:
+                            p_ref["demo_sl_order_id"] = new_oid
+                            break
 
     for pid, px, reason in to_close:
         close_sim_position(pid, px, reason)
@@ -1451,7 +1798,7 @@ def fetch_live_prices_batch(coins_list: list[dict]) -> tuple[str, dict[str, floa
 # =============================================================================
 # 6. STRICT SIGNAL ENGINE & DUAL TELEGRAM SENDER
 # =============================================================================
-def evaluate_signal(price: float, rsi: float, vwap: float, funding, cfg: dict, adx: float = None, plus_di: float = None, minus_di: float = None) -> str:
+def evaluate_signal(price: float, rsi: float, vwap: float, funding, cfg: dict, adx: float = None, plus_di: float = None, minus_di: float = None, htf_trend: str = None) -> str:
     if rsi is None or price is None:
         return "WAIT"
     above_vwap = (not cfg["vwap_filter"]) or (vwap is not None and price >= vwap)
@@ -1465,14 +1812,18 @@ def evaluate_signal(price: float, rsi: float, vwap: float, funding, cfg: dict, a
     adx_long_ok = (not adx_on) or (adx is None) or (adx >= adx_th and (plus_di is None or minus_di is None or plus_di >= minus_di))
     adx_short_ok = (not adx_on) or (adx is None) or (adx >= adx_th and (plus_di is None or minus_di is None or minus_di >= plus_di))
 
-    if rsi < cfg["long_th"] and above_vwap and long_funding_ok and adx_long_ok:
+    htf_on = bool(cfg.get("htf_filter", True))
+    htf_long_ok = (not htf_on) or (htf_trend in (None, "BULL"))
+    htf_short_ok = (not htf_on) or (htf_trend in (None, "BEAR"))
+
+    if rsi < cfg["long_th"] and above_vwap and long_funding_ok and adx_long_ok and htf_long_ok:
         return "LONG"
-    if rsi > cfg["short_th"] and below_vwap and short_funding_ok and adx_short_ok:
+    if rsi > cfg["short_th"] and below_vwap and short_funding_ok and adx_short_ok and htf_short_ok:
         return "SHORT"
     return "WAIT"
 
 
-def evaluate_scalp_setup(price: float, rsi: float, vwap: float, ema9: float, ema21: float, candle_conf: dict, cfg: dict, adx: float = None, plus_di: float = None, minus_di: float = None) -> dict:
+def evaluate_scalp_setup(price: float, rsi: float, vwap: float, ema9: float, ema21: float, candle_conf: dict, cfg: dict, adx: float = None, plus_di: float = None, minus_di: float = None, htf_trend: str = None) -> dict:
     if None in (price, rsi, vwap, ema9, ema21) or price <= 0 or ema21 <= 0:
         return {"code": "WAIT", "label": "SYNCING...", "trend": "NEUTRAL"}
 
@@ -1492,8 +1843,12 @@ def evaluate_scalp_setup(price: float, rsi: float, vwap: float, ema9: float, ema
     adx_bull_ok = (not adx_on) or (adx is None) or (adx >= adx_th and (plus_di is None or minus_di is None or plus_di >= minus_di))
     adx_bear_ok = (not adx_on) or (adx is None) or (adx >= adx_th and (plus_di is None or minus_di is None or minus_di >= plus_di))
 
-    bull_ok = bull_trend and near_zone and (48.0 <= rsi <= 62.0) and bool(candle_conf.get("bull_confirmed")) and adx_bull_ok
-    bear_ok = bear_trend and near_zone and (38.0 <= rsi <= 52.0) and bool(candle_conf.get("bear_confirmed")) and adx_bear_ok
+    htf_on = bool(cfg.get("htf_filter", True))
+    htf_bull_ok = (not htf_on) or (htf_trend in (None, "BULL"))
+    htf_bear_ok = (not htf_on) or (htf_trend in (None, "BEAR"))
+
+    bull_ok = bull_trend and near_zone and (48.0 <= rsi <= 62.0) and bool(candle_conf.get("bull_confirmed")) and adx_bull_ok and htf_bull_ok
+    bear_ok = bear_trend and near_zone and (38.0 <= rsi <= 52.0) and bool(candle_conf.get("bear_confirmed")) and adx_bear_ok and htf_bear_ok
 
     if bull_ok:
         return {"code": "SCALP_LONG", "label": "LONG • STRICT PULLBACK", "trend": "BULL"}
@@ -1665,9 +2020,29 @@ def sync_all_candle_histories(tf: str, coin_cache: dict, coins_list: list[dict])
         prev_closed_candle = closed[-2] if len(closed) >= 2 else None
         candle_conf = evaluate_closed_candle_confirmation(last_closed_candle, prev_closed_candle, last_ema21)
 
+        # Compute 1H Higher-Timeframe Trend (EMA 9 vs EMA 21 + Price vs EMA 21)
+        htf_trend = "NEUTRAL"
+        try:
+            if tf == "1h":
+                h_closes = closed_closes
+            else:
+                _, h_candles = fetch_candles_with_failover(item, "1h")
+                h_closes = [k["c"] for k in h_candles[:-1]]
+            if len(h_closes) >= 21:
+                h_ema9 = compute_ema_series(h_closes, 9)[-1]
+                h_ema21 = compute_ema_series(h_closes, 21)[-1]
+                h_last = h_closes[-1]
+                if h_ema9 > h_ema21 and h_last >= h_ema21:
+                    htf_trend = "BULL"
+                elif h_ema9 < h_ema21 and h_last <= h_ema21:
+                    htf_trend = "BEAR"
+        except Exception:
+            htf_trend = "NEUTRAL"
+
         day_start = get_utc_day_start_ms(cur["t"])
         vwap_base_pv, vwap_base_vol = compute_vwap_base(closed, day_start)
         return item["coin"], {
+            "htf_trend": htf_trend,
             "loaded": True,
             "source": source,
             "prev_close": prev_close,
@@ -1703,6 +2078,7 @@ def scanner_worker():
     last_sent = {}
     coin_cache = {}
     last_history_sync = 0.0
+    last_demo_pos_sync = 0.0
     last_synced_tf = None
     last_candle_bucket = 0
     last_coin_set = tuple(c["coin"] for c in get_active_coins_snapshot())
@@ -1788,8 +2164,9 @@ def scanner_worker():
             candle_conf = c.get("candle_conf") or {}
             funding = c.get("funding")
 
-            sig = evaluate_signal(price, rsi, vwap, funding, cfg, adx=adx, plus_di=plus_di, minus_di=minus_di)
-            scalp = evaluate_scalp_setup(price, rsi, vwap, ema9, ema21, candle_conf, cfg, adx=adx, plus_di=plus_di, minus_di=minus_di)
+            htf_trend = c.get("htf_trend")
+            sig = evaluate_signal(price, rsi, vwap, funding, cfg, adx=adx, plus_di=plus_di, minus_di=minus_di, htf_trend=htf_trend)
+            scalp = evaluate_scalp_setup(price, rsi, vwap, ema9, ema21, candle_conf, cfg, adx=adx, plus_di=plus_di, minus_di=minus_di, htf_trend=htf_trend)
             feed_name = batch_feed or c.get("source", "Live")
 
             scanned_rows.append({
@@ -1808,6 +2185,7 @@ def scanner_worker():
                 "scalpCode": scalp["code"],
                 "scalpLabel": scalp["label"],
                 "candleNote": candle_conf.get("note", ""),
+                "htfTrend": htf_trend or "NEUTRAL",
                 "funding": funding,
                 "rsi": rsi,
                 "adx": adx,
@@ -1863,6 +2241,10 @@ def scanner_worker():
                 SHARED_STATE["scans_completed"] += 1
                 SHARED_STATE["last_scan"] = now_ist_str()
                 SHARED_STATE["active_feed"] = batch_feed or "Render 2s Live"
+            # Sync Binance Demo positions every 12s (detects manual/native TP-SL closes on Binance)
+            if time.time() - last_demo_pos_sync >= 12.0:
+                last_demo_pos_sync = time.time()
+                demo_sync_positions()
             # Run Trade Dojo AI Auto-Simulation Engine on live prices & signals
             process_sim_tick(scanned_rows)
 
@@ -2075,6 +2457,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         <button id="adxFilterToggleBtn" type="button" class="btn btn-vwap active"><span id="adxFilterLabel">📐 ADX Filter: ON</span></button>
         <button id="vwapFilterToggleBtn" type="button" class="btn btn-vwap active"><span id="vwapFilterLabel">⚡ VWAP Filter: ON</span></button>
         <button id="fundingFilterToggleBtn" type="button" class="btn btn-funding active"><span id="fundingFilterLabel">💰 Funding Filter: ON</span></button>
+        <button id="htfFilterToggleBtn" type="button" class="btn btn-funding active"><span id="htfFilterLabel">🧭 1H Trend: ON</span></button>
         <button id="scalpAlertToggleBtn" type="button" class="btn btn-scalp active"><span id="scalpAlertLabel">🎯 Strict TG: ON</span></button>
         <button id="waveDensityBtn" type="button" class="btn btn-wave"><span id="waveDensityLabel">🌊 Density: HIGH</span></button>
         <button id="ribbonLightBtn" type="button" class="btn btn-light"><span id="ribbonLightLabel">💡 Ribbon Light: HIGH</span></button>
@@ -2132,6 +2515,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           <button id="simDemoKeyBtn" type="button" class="btn btn-light">🔑 Demo API</button>
           <button id="simManualOrderBtn" type="button" class="btn btn-sim-on">🎯 Manual Order (SL/TP)</button>
           <button id="simCloseAllBtn" type="button" class="btn btn-danger">✖ Close All Positions</button>
+          <a href="/api/sim/export-csv" class="btn btn-wave" download="trade_dojo_history.csv">📥 Export CSV</a>
           <button id="simResetBtn" type="button" class="btn">🔄 Reset Wallet</button>
         </div>
       </div>
@@ -2190,6 +2574,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         <button id="simTslToggleBtn" type="button" class="btn btn-sim-on" title="Auto Trailing Stop Loss"><span id="simTslToggleLabel">📈 TSL: ON</span></button>
         <div class="control-group" title="Profit % required before Trailing SL activates"><label for="simTslActInput" class="text-cyan">TSL Act%</label><input id="simTslActInput" type="number" min="0" max="50" step="0.1" value="1.0" class="mono text-cyan" style="width:52px;" /></div>
         <div class="control-group" title="Trailing distance % behind peak price"><label for="simTslTrailInput" class="text-amber">Trail%</label><input id="simTslTrailInput" type="number" min="0.1" max="25" step="0.1" value="0.8" class="mono text-amber" style="width:52px;" /></div>
+        <button id="simPartialToggleBtn" type="button" class="btn btn-sim-on" title="Book 50% profit & move SL to Breakeven"><span id="simPartialToggleLabel">✂️ Partial 50%: ON</span></button>
+        <div class="control-group" title="Profit % to trigger 50% Partial Booking + Breakeven SL"><label for="simPartialPctInput" class="text-green">Part%</label><input id="simPartialPctInput" type="number" min="0.2" max="50" step="0.1" value="1.0" class="mono text-green" style="width:50px;" /></div>
         <div class="control-group"><label for="simMaxPosInput" class="text-purple">Max Pos</label><input id="simMaxPosInput" type="number" min="1" max="15" step="1" value="3" class="mono text-purple" style="width:48px;" /></div>
         <div class="control-group" title="Max open positions in same direction (0 = unlimited)"><label for="simMaxSameDirInput" class="text-cyan">Max/Side</label><input id="simMaxSameDirInput" type="number" min="0" max="15" step="1" value="2" class="mono text-cyan" style="width:48px;" /></div>
         <div class="control-group" title="Auto-pause AI for the day if daily loss hits this % of Start Balance (0 = OFF)"><label for="simMaxDailyLossInput" class="text-red">Daily Loss %</label><input id="simMaxDailyLossInput" type="number" min="0" max="100" step="0.5" value="5.0" class="mono text-red" style="width:54px;" /></div>
@@ -2432,7 +2818,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const WAVE_MODES = ['HIGH', 'MED', 'LOW'];
       const LIGHT_MODES = ['HIGH', 'MED', 'LOW'];
 
-      let cfg = { timeframe: '15m', long_th: 30, short_th: 70, pullback_pct: 0.15, adx_th: 20, adx_filter: true, vwap_filter: true, funding_filter: true, scalp_alerts: true };
+      let cfg = { timeframe: '15m', long_th: 30, short_th: 70, pullback_pct: 0.15, adx_th: 20, adx_filter: true, vwap_filter: true, funding_filter: true, htf_filter: true, scalp_alerts: true };
       let simDemoInfo = {};
       let simCfg = { enabled: true, exec_mode: 'LOCAL', initial_balance: 1000, margin: 100, leverage: 5, tp_pct: 2.0, sl_pct: 1.0, tsl_enabled: true, tsl_activation_pct: 1.0, tsl_trail_pct: 0.8, max_positions: 3, max_same_dir: 2, max_daily_loss_pct: 5.0, trigger_mode: 'ALL', auto_reverse: true, tg_sim_alerts: false };
       let coins = [];
@@ -2593,6 +2979,11 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           const tslBtn = document.getElementById('simTslToggleBtn');
           tslBtn.className = `btn ${tslOn ? 'btn-sim-on' : 'btn-sim-off'}`;
           document.getElementById('simTslToggleLabel').textContent = `📈 TSL: ${tslOn ? 'ON' : 'OFF'}`;
+          const partOn = !!simCfg.partial_tp_enabled;
+          const partBtn = document.getElementById('simPartialToggleBtn');
+          partBtn.className = `btn ${partOn ? 'btn-sim-on' : 'btn-sim-off'}`;
+          document.getElementById('simPartialToggleLabel').textContent = `✂️ Partial 50%: ${partOn ? 'ON' : 'OFF'}`;
+          setVal('simPartialPctInput', simCfg.partial_tp_pct ?? 1.0);
           setVal('simMaxPosInput', simCfg.max_positions);
           setVal('simMaxSameDirInput', simCfg.max_same_dir ?? 2);
           setVal('simMaxDailyLossInput', simCfg.max_daily_loss_pct ?? 5.0);
@@ -2727,6 +3118,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
                 <div class="text-green">TP: ${p.tp_price != null ? '$' + fmtP(p.tp_price) : '<span class="text-dim">OFF</span>'}</div>
                 <div class="text-red">SL: ${p.sl_price != null ? '$' + fmtP(p.sl_price) : '<span class="text-dim">OFF</span>'}</div>
                 ${p.tsl_active ? '<div class="text-cyan" style="font-size:9px;font-weight:700;">📈 TSL ACTIVE</div>' : (simCfg.tsl_enabled ? `<div class="text-dim" style="font-size:9px;">TSL @ +${simCfg.tsl_activation_pct}%</div>` : '')}
+                ${p.partial_booked ? '<div class="text-green" style="font-size:9px;font-weight:700;">✂️ 50% BOOKED • BE</div>' : ''}
                 ${p.tpsl_manual ? '<div class="text-purple" style="font-size:9px;">MANUAL</div>' : ''}
               </td>
               <td class="text-right mono ${pnlCls}" style="font-weight:800;">
@@ -2776,6 +3168,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             } else if (ev.action === 'CLOSE') {
               const pTxt = fmtSignedMoney(ev.pnl);
               toast(`🏁 SIM CLOSE: ${ev.side} ${ev.pair} (${ev.reason}) | PnL ${pTxt}`, `Simulator closed ${cleanCoin} with ${ev.pnl >= 0 ? 'profit' : 'loss'} ${Math.abs(ev.pnl)} dollars`);
+            } else if (ev.action === 'PARTIAL') {
+              toast(`✂️ ${ev.reason} on ${ev.pair} | Booked ${fmtSignedMoney(ev.pnl)}`, `Partial profit booked on ${cleanCoin}, stop loss moved to breakeven`);
             } else if (ev.action === 'HALT') {
               toast(`🛑 ${ev.reason}`, 'Daily loss limit reached. AI trading paused for today.');
             }
@@ -2815,6 +3209,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             document.querySelectorAll('.btn-tf').forEach(b => b.classList.toggle('active', b.dataset.tf === cfg.timeframe));
             document.getElementById('vwapFilterLabel').textContent = `⚡ VWAP Filter: ${cfg.vwap_filter ? 'ON' : 'OFF'}`;
             document.getElementById('fundingFilterLabel').textContent = `💰 Funding Filter: ${cfg.funding_filter ? 'ON' : 'OFF'}`;
+            document.getElementById('htfFilterLabel').textContent = `🧭 1H Trend: ${cfg.htf_filter ? 'ON' : 'OFF'}`;
+            document.getElementById('htfFilterToggleBtn').classList.toggle('active', !!cfg.htf_filter);
             document.getElementById('scalpAlertLabel').textContent = `🎯 Strict TG: ${cfg.scalp_alerts ? 'ON' : 'OFF'}`;
           }
           if (d.sim) renderSimulator(d.sim);
@@ -2928,6 +3324,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       document.getElementById('adxFilterToggleBtn').addEventListener('click', () => pushCfg({ adx_filter: !cfg.adx_filter }));
       document.getElementById('vwapFilterToggleBtn').addEventListener('click', () => pushCfg({ vwap_filter: !cfg.vwap_filter }));
       document.getElementById('fundingFilterToggleBtn').addEventListener('click', () => pushCfg({ funding_filter: !cfg.funding_filter }));
+      document.getElementById('htfFilterToggleBtn').addEventListener('click', () => pushCfg({ htf_filter: !cfg.htf_filter }));
       document.getElementById('scalpAlertToggleBtn').addEventListener('click', () => pushCfg({ scalp_alerts: !cfg.scalp_alerts }));
 
       // Simulator controls
@@ -2939,6 +3336,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       document.getElementById('simTslToggleBtn').addEventListener('click', () => pushSimCfg({ tsl_enabled: !simCfg.tsl_enabled }));
       document.getElementById('simTslActInput').addEventListener('change', e => pushSimCfg({ tsl_activation_pct: parseFloat(e.target.value) }));
       document.getElementById('simTslTrailInput').addEventListener('change', e => pushSimCfg({ tsl_trail_pct: parseFloat(e.target.value) }));
+      document.getElementById('simPartialToggleBtn').addEventListener('click', () => pushSimCfg({ partial_tp_enabled: !simCfg.partial_tp_enabled }));
+      document.getElementById('simPartialPctInput').addEventListener('change', e => pushSimCfg({ partial_tp_pct: parseFloat(e.target.value) }));
       document.getElementById('simMaxPosInput').addEventListener('change', e => pushSimCfg({ max_positions: parseInt(e.target.value, 10) }));
       document.getElementById('simMaxSameDirInput').addEventListener('change', e => pushSimCfg({ max_same_dir: parseInt(e.target.value, 10) }));
       document.getElementById('simMaxDailyLossInput').addEventListener('change', e => pushSimCfg({ max_daily_loss_pct: parseFloat(e.target.value) }));
@@ -3459,6 +3858,27 @@ class WebTerminalHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(txt)
             return
+        if path == "/api/sim/export-csv":
+            with STATE_LOCK:
+                hist = list(SIM_STATE["history"])
+            buf = io.StringIO()
+            writer = csv.writer(buf)
+            writer.writerow(["Closed Time", "Pair", "Side", "Source", "Exec Mode", "Entry", "Exit", "Margin ($)", "Leverage", "Notional ($)", "Fees ($)", "Net PnL ($)", "ROI (%)", "Exit Reason"])
+            for h in hist:
+                writer.writerow([
+                    h.get("closed_at", ""), h.get("pair", ""), h.get("side", ""), h.get("source", ""),
+                    h.get("exec_mode", "LOCAL"), h.get("entry", ""), h.get("exit", ""), h.get("margin", ""),
+                    h.get("leverage", ""), h.get("notional", ""), h.get("fees", ""), h.get("net_pnl", ""),
+                    h.get("roi_pct", ""), h.get("reason", ""),
+                ])
+            csv_bytes = buf.getvalue().encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/csv; charset=utf-8")
+            self.send_header("Content-Disposition", 'attachment; filename="trade_dojo_history.csv"')
+            self.send_header("Content-Length", str(len(csv_bytes)))
+            self.end_headers()
+            self.wfile.write(csv_bytes)
+            return
         if path == "/api/state":
             active_list = get_active_coins_snapshot()
             sim_snap = get_sim_snapshot()
@@ -3554,6 +3974,8 @@ class WebTerminalHandler(BaseHTTPRequestHandler):
                     CONFIG["vwap_filter"] = bool(body["vwap_filter"])
                 if "funding_filter" in body:
                     CONFIG["funding_filter"] = bool(body["funding_filter"])
+                if "htf_filter" in body:
+                    CONFIG["htf_filter"] = bool(body["htf_filter"])
                 if "scalp_alerts" in body:
                     CONFIG["scalp_alerts"] = bool(body["scalp_alerts"])
                 cfg_copy = dict(CONFIG)
@@ -3605,6 +4027,14 @@ class WebTerminalHandler(BaseHTTPRequestHandler):
                     v = float(body["tsl_trail_pct"])
                     if 0.1 <= v <= 50.0:
                         SIM_CONFIG["tsl_trail_pct"] = round(v, 2)
+                if "partial_tp_enabled" in body:
+                    SIM_CONFIG["partial_tp_enabled"] = bool(body["partial_tp_enabled"])
+                if "partial_tp_pct" in body:
+                    v = float(body["partial_tp_pct"])
+                    if 0.2 <= v <= 50.0:
+                        SIM_CONFIG["partial_tp_pct"] = round(v, 2)
+                if "native_tpsl" in body:
+                    SIM_CONFIG["native_tpsl"] = bool(body["native_tpsl"])
                 if "max_positions" in body:
                     v = int(body["max_positions"])
                     if 1 <= v <= 20:
@@ -3630,6 +4060,7 @@ class WebTerminalHandler(BaseHTTPRequestHandler):
                 if "tg_sim_alerts" in body:
                     SIM_CONFIG["tg_sim_alerts"] = bool(body["tg_sim_alerts"])
                 scfg_copy = dict(SIM_CONFIG)
+            save_persisted_state()
             self._send_json({"ok": True, "config": scfg_copy})
             return
 
@@ -3704,6 +4135,7 @@ class WebTerminalHandler(BaseHTTPRequestHandler):
                 SIM_STATE["history"] = []
                 SIM_STATE["last_close_ts"] = {}
                 SIM_STATE["latest_event"] = None
+            save_persisted_state()
             self._send_json({"ok": True, "sim": get_sim_snapshot()})
             return
 
@@ -3798,6 +4230,7 @@ class WebTerminalHandler(BaseHTTPRequestHandler):
 
 
 def main():
+    load_persisted_state()
     if CONFIG["timeframe"] not in TF_MS:
         print(f"[ERROR] Unsupported TIMEFRAME: {CONFIG['timeframe']}")
         sys.exit(1)
