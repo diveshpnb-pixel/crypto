@@ -52,6 +52,8 @@ SIM_CONFIG = {
     "tp_pct": float(os.getenv("SIM_TP_PCT", "2.0")),
     "sl_pct": float(os.getenv("SIM_SL_PCT", "1.0")),
     "max_positions": int(os.getenv("SIM_MAX_POSITIONS", "3")),
+    "max_same_dir": int(os.getenv("SIM_MAX_SAME_DIR", "2")),
+    "max_daily_loss_pct": float(os.getenv("SIM_MAX_DAILY_LOSS_PCT", "5.0")),
     "fee_pct": float(os.getenv("SIM_FEE_PCT", "0.05")),
     "trigger_mode": os.getenv("SIM_TRIGGER_MODE", "ALL").strip().upper() or "ALL",
     "auto_reverse": os.getenv("SIM_AUTO_REVERSE", "true").strip().lower() in ("1", "true", "yes", "on"),
@@ -178,7 +180,14 @@ SHARED_STATE = {
 
 SIM_STATE = {
     "balance": float(SIM_CONFIG["initial_balance"]),
+    "peak_equity": float(SIM_CONFIG["initial_balance"]),
+    "max_drawdown_pct": 0.0,
+    "daily_date": datetime.now(IST).strftime("%Y-%m-%d"),
+    "daily_realized_pnl": 0.0,
+    "daily_loss_halted": False,
     "realized_pnl": 0.0,
+    "gross_profit": 0.0,
+    "gross_loss": 0.0,
     "total_fees": 0.0,
     "wins": 0,
     "losses": 0,
@@ -229,6 +238,10 @@ def now_ist_str() -> str:
 
 def now_ist_full() -> str:
     return datetime.now(IST).strftime("%d %b %H:%M:%S IST")
+
+
+def now_ist_date() -> str:
+    return datetime.now(IST).strftime("%Y-%m-%d")
 
 
 def get_utc_day_start_ms(ts_ms: int) -> int:
@@ -458,6 +471,53 @@ def _record_sim_event_locked(action: str, pair: str, side: str, price: float, pn
     }
 
 
+def _update_drawdown_locked():
+    unrealized = sum(p.get("unrealized_pnl", 0.0) for p in SIM_STATE["positions"])
+    locked_margin = sum(p.get("margin", 0.0) for p in SIM_STATE["positions"])
+    equity = SIM_STATE["balance"] + locked_margin + unrealized
+    if equity > SIM_STATE["peak_equity"]:
+        SIM_STATE["peak_equity"] = equity
+    peak = SIM_STATE["peak_equity"]
+    if peak > 0:
+        dd = max(0.0, ((peak - equity) / peak) * 100.0)
+        if dd > SIM_STATE["max_drawdown_pct"]:
+            SIM_STATE["max_drawdown_pct"] = dd
+
+
+def _sync_daily_guard_locked() -> str | None:
+    """Resets daily PnL at midnight IST and checks Max Daily Loss Limit."""
+    today = now_ist_date()
+    if SIM_STATE.get("daily_date") != today:
+        SIM_STATE["daily_date"] = today
+        SIM_STATE["daily_realized_pnl"] = 0.0
+        SIM_STATE["daily_loss_halted"] = False
+
+    max_dl_pct = float(SIM_CONFIG.get("max_daily_loss_pct", 0.0))
+    if max_dl_pct <= 0:
+        SIM_STATE["daily_loss_halted"] = False
+        return None
+
+    init_bal = float(SIM_CONFIG.get("initial_balance", 1000.0)) or 1000.0
+    limit_usd = init_bal * (max_dl_pct / 100.0)
+    unrealized = sum(p.get("unrealized_pnl", 0.0) for p in SIM_STATE["positions"])
+    daily_total = SIM_STATE["daily_realized_pnl"] + unrealized
+
+    if daily_total <= -limit_usd and not SIM_STATE["daily_loss_halted"]:
+        SIM_STATE["daily_loss_halted"] = True
+        _record_sim_event_locked(
+            "HALT", "DAILY GUARD", "HALT", 0.0,
+            pnl=round(daily_total, 2),
+            reason=f"Max Daily Loss -{max_dl_pct:g}% (-${limit_usd:.2f}) reached"
+        )
+        if SIM_CONFIG.get("tg_sim_alerts"):
+            return (
+                f"🛑 <b>[SIM DAILY LOSS GUARD TRIGGERED]</b>\n"
+                f"📉 Today PnL: <b>-${abs(daily_total):.2f}</b> (Limit: -${limit_usd:.2f} / -{max_dl_pct:g}%)\n"
+                f"⏸️ AI Auto-Trading paused until next IST day (or manual Resume).\n⏰ {now_ist_str()}"
+            )
+    return None
+
+
 def open_sim_position(
     coin: str,
     pair: str,
@@ -496,8 +556,18 @@ def open_sim_position(
         if existing_same and source == "AI":
             return False, "Position already open", None
 
+        _sync_daily_guard_locked()
+        if source == "AI" and SIM_STATE.get("daily_loss_halted"):
+            return False, "Daily Loss Limit reached — AI paused for today", None
+
         if len(SIM_STATE["positions"]) >= int(scfg["max_positions"]):
             return False, f"Max open positions ({scfg['max_positions']}) reached", None
+
+        max_same_dir = int(scfg.get("max_same_dir", 0))
+        if max_same_dir > 0:
+            same_dir_cnt = sum(1 for p in SIM_STATE["positions"] if p["side"] == side)
+            if same_dir_cnt >= max_same_dir:
+                return False, f"Max {side} limit ({max_same_dir}/side) reached", None
 
         notional = margin * leverage
         entry_fee = notional * (fee_pct / 100.0)
@@ -660,13 +730,22 @@ def close_sim_position(pos_id: str, exit_price: float = None, reason: str = "MAN
 
         net_roi = (net_pnl / pos["margin"]) * 100.0 if pos["margin"] > 0 else 0.0
 
+        if SIM_STATE.get("daily_date") != now_ist_date():
+            SIM_STATE["daily_date"] = now_ist_date()
+            SIM_STATE["daily_realized_pnl"] = 0.0
+            SIM_STATE["daily_loss_halted"] = False
         SIM_STATE["balance"] += return_amt
         SIM_STATE["realized_pnl"] += net_pnl
+        SIM_STATE["daily_realized_pnl"] += net_pnl
+        _update_drawdown_locked()
+        halt_tg_msg = _sync_daily_guard_locked()
         SIM_STATE["total_fees"] += exit_fee
         if net_pnl >= 0:
             SIM_STATE["wins"] += 1
+            SIM_STATE["gross_profit"] += net_pnl
         else:
             SIM_STATE["losses"] += 1
+            SIM_STATE["gross_loss"] += abs(net_pnl)
         SIM_STATE["last_close_ts"][pos["coin"]] = time.time()
 
         closed_rec = {
@@ -703,6 +782,8 @@ def close_sim_position(pos_id: str, exit_price: float = None, reason: str = "MAN
 
     if tg_msg:
         send_telegram(tg_msg)
+    if halt_tg_msg:
+        send_telegram(halt_tg_msg)
     return True, "Closed", closed_rec
 
 
@@ -737,11 +818,17 @@ def process_sim_tick(scanned_rows: list[dict]):
                     to_close.append((pos["id"], px, "TP HIT"))
                 elif sl_px is not None and px >= sl_px:
                     to_close.append((pos["id"], px, "SL HIT"))
+        _update_drawdown_locked()
+        halt_msg = _sync_daily_guard_locked()
+        is_halted = bool(SIM_STATE.get("daily_loss_halted"))
+
+    if halt_msg:
+        send_telegram(halt_msg)
 
     for pid, px, reason in to_close:
         close_sim_position(pid, px, reason)
 
-    if not scfg.get("enabled"):
+    if not scfg.get("enabled") or is_halted:
         return
 
     trigger_mode = scfg.get("trigger_mode", "ALL")
@@ -810,16 +897,63 @@ def get_sim_snapshot() -> dict:
         equity = balance + locked_margin + unrealized
         init_bal = float(scfg["initial_balance"]) or 1000.0
         total_roi_pct = ((equity - init_bal) / init_bal) * 100.0
+        if equity > SIM_STATE["peak_equity"]:
+            SIM_STATE["peak_equity"] = equity
+        peak = SIM_STATE["peak_equity"] or init_bal
+        cur_dd_pct = max(0.0, ((peak - equity) / peak) * 100.0) if peak > 0 else 0.0
+        if cur_dd_pct > SIM_STATE["max_drawdown_pct"]:
+            SIM_STATE["max_drawdown_pct"] = cur_dd_pct
+
+        gp = SIM_STATE["gross_profit"]
+        gl = SIM_STATE["gross_loss"]
+        if gl > 0:
+            profit_factor = round(gp / gl, 2)
+        elif gp > 0:
+            profit_factor = 99.99
+        else:
+            profit_factor = 0.0
+
         wins = SIM_STATE["wins"]
         losses = SIM_STATE["losses"]
         total_closed = wins + losses
         win_rate = (wins / total_closed * 100.0) if total_closed > 0 else 0.0
+        max_dd = round(SIM_STATE["max_drawdown_pct"], 2)
+
+        if total_closed < 10:
+            readiness = "TESTING"
+        elif profit_factor >= 1.3 and max_dd <= 15.0 and SIM_STATE["realized_pnl"] > 0:
+            readiness = "READY"
+        else:
+            readiness = "TUNE"
+
+        _sync_daily_guard_locked()
+        daily_realized = SIM_STATE["daily_realized_pnl"]
+        daily_total = daily_realized + unrealized
+        max_dl_pct = float(scfg.get("max_daily_loss_pct", 0.0))
+        daily_limit_usd = round(init_bal * (max_dl_pct / 100.0), 2) if max_dl_pct > 0 else 0.0
+        open_longs = sum(1 for p in positions if p["side"] == "LONG")
+        open_shorts = sum(1 for p in positions if p["side"] == "SHORT")
+
         return {
             "config": scfg,
             "balance": round(balance, 2),
+            "daily_date": SIM_STATE["daily_date"],
+            "daily_realized_pnl": round(daily_realized, 2),
+            "daily_total_pnl": round(daily_total, 2),
+            "daily_loss_limit_usd": daily_limit_usd,
+            "daily_loss_halted": bool(SIM_STATE["daily_loss_halted"]),
+            "open_longs": open_longs,
+            "open_shorts": open_shorts,
             "locked_margin": round(locked_margin, 2),
             "unrealized_pnl": round(unrealized, 2),
             "realized_pnl": round(SIM_STATE["realized_pnl"], 2),
+            "gross_profit": round(gp, 2),
+            "gross_loss": round(gl, 2),
+            "profit_factor": profit_factor,
+            "max_drawdown_pct": max_dd,
+            "current_drawdown_pct": round(cur_dd_pct, 2),
+            "peak_equity": round(peak, 2),
+            "readiness": readiness,
             "total_fees": round(SIM_STATE["total_fees"], 2),
             "equity": round(equity, 2),
             "total_roi_pct": round(total_roi_pct, 2),
@@ -1545,8 +1679,9 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     .btn-tab.active { background: rgba(168, 85, 247, 0.22); color: var(--purple-light); border-color: var(--purple-border); }
     .main { padding: 16px 0 42px; }
     .kpi-grid { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 12px; margin-bottom: 16px; }
-    @media (max-width: 1320px) { .kpi-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
-    @media (max-width: 680px) { .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+    .sim-kpi-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-bottom: 14px; }
+    @media (max-width: 1320px) { .kpi-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } .sim-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+    @media (max-width: 680px) { .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } .sim-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
     .kpi-card { border: 1px solid var(--border); border-radius: var(--radius); padding: 13px 14px; display: flex; flex-direction: column; justify-content: space-between; }
     .kpi-top { display: flex; align-items: center; justify-content: space-between; font-size: 11px; font-weight: 600; text-transform: uppercase; color: var(--text-muted); text-shadow: 0 1px 6px rgba(0, 0, 0, 0.85); }
     .kpi-val { font-size: 20px; font-weight: 700; margin-top: 6px; display: flex; align-items: baseline; justify-content: space-between; }
@@ -1698,16 +1833,19 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         <div class="sim-title">
           <span>🥋 TRADE DOJO — AI AUTO-TRADING SIMULATOR &amp; LIVE PNL ENGINE</span>
           <span id="simStatusPill" class="pill pill-cloud mono">AI AUTO: ACTIVE</span>
+          <span id="simReadinessPill" class="pill badge-wait mono">⏳ TESTING (0/10 TRADES)</span>
+          <span id="simDailyGuardPill" class="pill pill-cloud mono">🛡️ DAILY GUARD: OK</span>
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button id="simResumeDailyBtn" type="button" class="btn btn-vwap active" style="display:none;">▶ Resume AI Today</button>
           <button id="simManualOrderBtn" type="button" class="btn btn-sim-on">🎯 Manual Order (SL/TP)</button>
           <button id="simCloseAllBtn" type="button" class="btn btn-danger">✖ Close All Positions</button>
           <button id="simResetBtn" type="button" class="btn">🔄 Reset Wallet</button>
         </div>
       </div>
 
-      <!-- SIMULATOR KPI CARDS -->
-      <div class="kpi-grid" style="margin-bottom: 14px;">
+      <!-- SIMULATOR KPI CARDS (8 METRICS: INCL. PROFIT FACTOR & MAX DRAWDOWN) -->
+      <div class="sim-kpi-grid">
         <div class="kpi-card">
           <div class="kpi-top"><span>Available Balance</span><span class="text-cyan mono">FREE</span></div>
           <div id="simAvailBal" class="kpi-val mono">$1,000.00</div>
@@ -1734,6 +1872,16 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           <div id="simWinLossSub" class="kpi-sub mono">0W / 0L (0 Trades)</div>
         </div>
         <div class="kpi-card">
+          <div class="kpi-top"><span>Profit Factor</span><span id="simPfBadge" class="text-amber mono">TARGET &ge;1.3</span></div>
+          <div id="simProfitFactor" class="kpi-val mono text-cyan">0.00</div>
+          <div id="simGpGlSub" class="kpi-sub mono">GP: $0.00 / GL: $0.00</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-top"><span>Max Drawdown</span><span id="simDdBadge" class="text-green mono">SAFE &le;15%</span></div>
+          <div id="simMaxDd" class="kpi-val mono text-green">0.00%</div>
+          <div id="simCurDdSub" class="kpi-sub mono">Current DD: 0.00%</div>
+        </div>
+        <div class="kpi-card">
           <div class="kpi-top"><span>Open Positions</span><span class="text-cyan mono">ACTIVE</span></div>
           <div class="kpi-val mono"><span id="simOpenCount" class="text-purple">0</span><span id="simMaxPosSub" class="text-dim" style="font-size:12px;">/ 3</span></div>
           <div id="simActiveLevSub" class="kpi-sub mono">Margin: $100 • 5x</div>
@@ -1748,6 +1896,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         <div class="control-group"><label for="simTpInput" class="text-green">TP (%)</label><input id="simTpInput" type="number" min="0.2" max="50" step="0.1" value="2.0" class="mono text-green" /></div>
         <div class="control-group"><label for="simSlInput" class="text-red">SL (%)</label><input id="simSlInput" type="number" min="0.2" max="50" step="0.1" value="1.0" class="mono text-red" /></div>
         <div class="control-group"><label for="simMaxPosInput" class="text-purple">Max Pos</label><input id="simMaxPosInput" type="number" min="1" max="15" step="1" value="3" class="mono text-purple" style="width:48px;" /></div>
+        <div class="control-group" title="Max open positions in same direction (0 = unlimited)"><label for="simMaxSameDirInput" class="text-cyan">Max/Side</label><input id="simMaxSameDirInput" type="number" min="0" max="15" step="1" value="2" class="mono text-cyan" style="width:48px;" /></div>
+        <div class="control-group" title="Auto-pause AI for the day if daily loss hits this % of Start Balance (0 = OFF)"><label for="simMaxDailyLossInput" class="text-red">Daily Loss %</label><input id="simMaxDailyLossInput" type="number" min="0" max="100" step="0.5" value="5.0" class="mono text-red" style="width:54px;" /></div>
         <div class="control-group"><label for="simInitBalInput" class="text-muted">Start Bal ($)</label><input id="simInitBalInput" type="number" min="100" max="1000000" step="100" value="1000" class="mono" style="width:78px;" /></div>
         <div class="control-group">
           <label for="simTriggerSelect" class="text-cyan">AI Trigger</label>
@@ -1922,7 +2072,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const LIGHT_MODES = ['HIGH', 'MED', 'LOW'];
 
       let cfg = { timeframe: '15m', long_th: 30, short_th: 70, pullback_pct: 0.15, adx_th: 20, adx_filter: true, vwap_filter: true, funding_filter: true, scalp_alerts: true };
-      let simCfg = { enabled: true, initial_balance: 1000, margin: 100, leverage: 5, tp_pct: 2.0, sl_pct: 1.0, max_positions: 3, trigger_mode: 'ALL', auto_reverse: true, tg_sim_alerts: false };
+      let simCfg = { enabled: true, initial_balance: 1000, margin: 100, leverage: 5, tp_pct: 2.0, sl_pct: 1.0, max_positions: 3, max_same_dir: 2, max_daily_loss_pct: 5.0, trigger_mode: 'ALL', auto_reverse: true, tg_sim_alerts: false };
       let coins = [];
       let simPositionsCache = [];
       let editingPosId = null;
@@ -2076,6 +2226,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           setVal('simTpInput', simCfg.tp_pct);
           setVal('simSlInput', simCfg.sl_pct);
           setVal('simMaxPosInput', simCfg.max_positions);
+          setVal('simMaxSameDirInput', simCfg.max_same_dir ?? 2);
+          setVal('simMaxDailyLossInput', simCfg.max_daily_loss_pct ?? 5.0);
           setVal('simInitBalInput', simCfg.initial_balance);
           setVal('simTriggerSelect', simCfg.trigger_mode);
 
@@ -2086,7 +2238,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           document.getElementById('simTgAlertBtn').classList.toggle('active', !!simCfg.tg_sim_alerts);
 
           document.getElementById('simMaxPosSub').textContent = `/ ${simCfg.max_positions}`;
-          document.getElementById('simActiveLevSub').textContent = `Margin: $${simCfg.margin} • ${simCfg.leverage}x`;
+          const dirTxt = (simCfg.max_same_dir ?? 0) > 0 ? `Max ${simCfg.max_same_dir}/side` : 'No side cap';
+          document.getElementById('simActiveLevSub').textContent = `L:${sim.open_longs ?? 0} S:${sim.open_shorts ?? 0} • ${dirTxt} • ${simCfg.leverage}x`;
           document.getElementById('simInitBalSub').textContent = `Start: ${fmtMoney(simCfg.initial_balance)}`;
         }
 
@@ -2105,10 +2258,56 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         const reEl = document.getElementById('simRealizedPnl');
         reEl.textContent = fmtSignedMoney(sim.realized_pnl);
         reEl.className = `kpi-val mono ${sim.realized_pnl >= 0 ? 'text-green' : 'text-red'}`;
-        document.getElementById('simFeesSub').textContent = `Total Fees: ${fmtMoney(sim.total_fees)}`;
+        const dlLimTxt = sim.daily_loss_limit_usd > 0 ? ` / Lim -${fmtMoney(sim.daily_loss_limit_usd)}` : '';
+        document.getElementById('simFeesSub').textContent = `Today: ${fmtSignedMoney(sim.daily_total_pnl)}${dlLimTxt} | Fees: ${fmtMoney(sim.total_fees)}`;
+
+        // Daily Loss Guard Pill & Resume Button
+        const gPill = document.getElementById('simDailyGuardPill');
+        const resBtn = document.getElementById('simResumeDailyBtn');
+        if (sim.daily_loss_halted) {
+          gPill.textContent = `🛑 DAILY LOSS HALT (${fmtSignedMoney(sim.daily_total_pnl)})`;
+          gPill.className = 'pill badge-short mono';
+          resBtn.style.display = '';
+        } else if (sim.daily_loss_limit_usd > 0) {
+          gPill.textContent = `🛡️ DAILY GUARD: ${fmtSignedMoney(sim.daily_total_pnl)} / -${fmtMoney(sim.daily_loss_limit_usd)}`;
+          gPill.className = 'pill pill-cloud mono';
+          resBtn.style.display = 'none';
+        } else {
+          gPill.textContent = '🛡️ DAILY GUARD: OFF';
+          gPill.className = 'pill badge-neutral mono';
+          resBtn.style.display = 'none';
+        }
 
         document.getElementById('simWinRate').textContent = `${Number(sim.win_rate || 0).toFixed(1)}%`;
         document.getElementById('simWinLossSub').textContent = `${sim.wins}W / ${sim.losses}L (${sim.total_trades} Trades)`;
+
+        // Profit Factor
+        const pf = Number(sim.profit_factor || 0);
+        const pfEl = document.getElementById('simProfitFactor');
+        pfEl.textContent = pf >= 99.99 ? '∞' : pf.toFixed(2);
+        pfEl.className = `kpi-val mono ${pf >= 1.3 ? 'text-green' : pf >= 1.0 ? 'text-amber' : 'text-red'}`;
+        document.getElementById('simGpGlSub').textContent = `GP: ${fmtMoney(sim.gross_profit)} / GL: ${fmtMoney(sim.gross_loss)}`;
+
+        // Max Drawdown
+        const maxDd = Number(sim.max_drawdown_pct || 0);
+        const curDd = Number(sim.current_drawdown_pct || 0);
+        const ddEl = document.getElementById('simMaxDd');
+        ddEl.textContent = `${maxDd.toFixed(2)}%`;
+        ddEl.className = `kpi-val mono ${maxDd <= 10 ? 'text-green' : maxDd <= 15 ? 'text-amber' : 'text-red'}`;
+        document.getElementById('simCurDdSub').textContent = `Current DD: ${curDd.toFixed(2)}% | Peak: ${fmtMoney(sim.peak_equity)}`;
+
+        // Strategy Readiness Pill
+        const rPill = document.getElementById('simReadinessPill');
+        if (sim.readiness === 'READY') {
+          rPill.textContent = '✅ REAL-MONEY READY';
+          rPill.className = 'pill badge-long mono';
+        } else if (sim.readiness === 'TUNE') {
+          rPill.textContent = '⚠️ NEEDS TUNING';
+          rPill.className = 'pill badge-short mono';
+        } else {
+          rPill.textContent = `⏳ TESTING (${sim.total_trades}/10 TRADES)`;
+          rPill.className = 'pill badge-wait mono';
+        }
 
         const positions = sim.positions || [];
         simPositionsCache = positions;
@@ -2187,6 +2386,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             } else if (ev.action === 'CLOSE') {
               const pTxt = fmtSignedMoney(ev.pnl);
               toast(`🏁 SIM CLOSE: ${ev.side} ${ev.pair} (${ev.reason}) | PnL ${pTxt}`, `Simulator closed ${cleanCoin} with ${ev.pnl >= 0 ? 'profit' : 'loss'} ${Math.abs(ev.pnl)} dollars`);
+            } else if (ev.action === 'HALT') {
+              toast(`🛑 ${ev.reason}`, 'Daily loss limit reached. AI trading paused for today.');
             }
           }
         }
@@ -2346,6 +2547,14 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       document.getElementById('simTpInput').addEventListener('change', e => pushSimCfg({ tp_pct: parseFloat(e.target.value) }));
       document.getElementById('simSlInput').addEventListener('change', e => pushSimCfg({ sl_pct: parseFloat(e.target.value) }));
       document.getElementById('simMaxPosInput').addEventListener('change', e => pushSimCfg({ max_positions: parseInt(e.target.value, 10) }));
+      document.getElementById('simMaxSameDirInput').addEventListener('change', e => pushSimCfg({ max_same_dir: parseInt(e.target.value, 10) }));
+      document.getElementById('simMaxDailyLossInput').addEventListener('change', e => pushSimCfg({ max_daily_loss_pct: parseFloat(e.target.value) }));
+      document.getElementById('simResumeDailyBtn').addEventListener('click', async () => {
+        const r = await fetch('/api/sim/resume-daily', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+        const d = await r.json();
+        if (d.ok) toast('▶ Daily Loss Guard cleared — AI resumed for today');
+        poll();
+      });
       document.getElementById('simInitBalInput').addEventListener('change', e => pushSimCfg({ initial_balance: parseFloat(e.target.value) }));
       document.getElementById('simTriggerSelect').addEventListener('change', e => pushSimCfg({ trigger_mode: e.target.value }));
       document.getElementById('simReverseBtn').addEventListener('click', () => pushSimCfg({ auto_reverse: !simCfg.auto_reverse }));
@@ -2806,6 +3015,16 @@ class WebTerminalHandler(BaseHTTPRequestHandler):
                     v = int(body["max_positions"])
                     if 1 <= v <= 20:
                         SIM_CONFIG["max_positions"] = v
+                if "max_same_dir" in body:
+                    v = int(body["max_same_dir"])
+                    if 0 <= v <= 20:
+                        SIM_CONFIG["max_same_dir"] = v
+                if "max_daily_loss_pct" in body:
+                    v = float(body["max_daily_loss_pct"])
+                    if 0.0 <= v <= 100.0:
+                        SIM_CONFIG["max_daily_loss_pct"] = round(v, 2)
+                        if v == 0.0:
+                            SIM_STATE["daily_loss_halted"] = False
                 if "initial_balance" in body:
                     v = float(body["initial_balance"])
                     if 10.0 <= v <= 10_000_000.0:
@@ -2876,7 +3095,14 @@ class WebTerminalHandler(BaseHTTPRequestHandler):
                     init_bal = 1000.0
                 SIM_CONFIG["initial_balance"] = round(init_bal, 2)
                 SIM_STATE["balance"] = round(init_bal, 2)
+                SIM_STATE["peak_equity"] = round(init_bal, 2)
+                SIM_STATE["max_drawdown_pct"] = 0.0
+                SIM_STATE["daily_date"] = now_ist_date()
+                SIM_STATE["daily_realized_pnl"] = 0.0
+                SIM_STATE["daily_loss_halted"] = False
                 SIM_STATE["realized_pnl"] = 0.0
+                SIM_STATE["gross_profit"] = 0.0
+                SIM_STATE["gross_loss"] = 0.0
                 SIM_STATE["total_fees"] = 0.0
                 SIM_STATE["wins"] = 0
                 SIM_STATE["losses"] = 0
@@ -2884,6 +3110,14 @@ class WebTerminalHandler(BaseHTTPRequestHandler):
                 SIM_STATE["history"] = []
                 SIM_STATE["last_close_ts"] = {}
                 SIM_STATE["latest_event"] = None
+            self._send_json({"ok": True, "sim": get_sim_snapshot()})
+            return
+
+        if path == "/api/sim/resume-daily":
+            with STATE_LOCK:
+                SIM_STATE["daily_loss_halted"] = False
+                SIM_STATE["daily_realized_pnl"] = 0.0
+                SIM_STATE["daily_date"] = now_ist_date()
             self._send_json({"ok": True, "sim": get_sim_snapshot()})
             return
 
