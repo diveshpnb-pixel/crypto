@@ -41,8 +41,9 @@ CONFIG = {
     "timeframe": os.getenv("TIMEFRAME", "15m").strip() or "15m",
     "long_th": float(os.getenv("LONG_RSI_TH", "30")),
     "short_th": float(os.getenv("SHORT_RSI_TH", "70")),
-    "pullback_pct": float(os.getenv("PULLBACK_PCT", "0.15")),
+    "pullback_pct": float(os.getenv("PULLBACK_PCT", "0.25")),
     "adx_th": float(os.getenv("ADX_TH", "20")),
+    "entry_mode": (os.getenv("AI_ENTRY_MODE", "RELAXED").strip().upper() if os.getenv("AI_ENTRY_MODE", "RELAXED").strip().upper() in ("RELAXED", "STRICT") else "RELAXED"),
     "adx_filter": os.getenv("ADX_FILTER_ENABLED", "true").strip().lower() in ("1", "true", "yes", "on"),
     "vwap_filter": os.getenv("VWAP_FILTER_ENABLED", "true").strip().lower() in ("1", "true", "yes", "on"),
     "funding_filter": os.getenv("FUNDING_FILTER_ENABLED", "true").strip().lower() in ("1", "true", "yes", "on"),
@@ -543,10 +544,18 @@ def evaluate_closed_candle_confirmation(last_closed: dict, prev_closed: dict, la
     bull_ok = touched_ema21_low and (c >= o) and (lower_wick_ratio >= 0.25)
     bear_ok = touched_ema21_high and (c <= o) and (upper_wick_ratio >= 0.25)
 
+    if bull_ok and bear_ok:
+        note = "Bull+Bear Wick OK"
+    elif bull_ok:
+        note = "Bull Wick OK"
+    elif bear_ok:
+        note = "Bear Wick OK"
+    else:
+        note = "Awaiting Wick/Close"
     return {
         "bull_confirmed": bull_ok,
         "bear_confirmed": bear_ok,
-        "note": "Wick+Close OK" if (bull_ok or bear_ok) else "Awaiting Wick/Close",
+        "note": note,
     }
 
 
@@ -1847,13 +1856,20 @@ def evaluate_scalp_setup(price: float, rsi: float, vwap: float, ema9: float, ema
     htf_bull_ok = (not htf_on) or (htf_trend in (None, "BULL"))
     htf_bear_ok = (not htf_on) or (htf_trend in (None, "BEAR"))
 
-    bull_ok = bull_trend and near_zone and (48.0 <= rsi <= 62.0) and bool(candle_conf.get("bull_confirmed")) and adx_bull_ok and htf_bull_ok
-    bear_ok = bear_trend and near_zone and (38.0 <= rsi <= 52.0) and bool(candle_conf.get("bear_confirmed")) and adx_bear_ok and htf_bear_ok
+    entry_mode = str(cfg.get("entry_mode", "RELAXED")).upper()
+    if entry_mode == "RELAXED":
+        bull_ok = bull_trend and near_zone and (45.0 <= rsi <= 68.0) and adx_bull_ok and htf_bull_ok
+        bear_ok = bear_trend and near_zone and (32.0 <= rsi <= 55.0) and adx_bear_ok and htf_bear_ok
+        lbl_tag = "RELAXED PULLBACK"
+    else:
+        bull_ok = bull_trend and near_zone and (48.0 <= rsi <= 62.0) and bool(candle_conf.get("bull_confirmed")) and adx_bull_ok and htf_bull_ok
+        bear_ok = bear_trend and near_zone and (38.0 <= rsi <= 52.0) and bool(candle_conf.get("bear_confirmed")) and adx_bear_ok and htf_bear_ok
+        lbl_tag = "STRICT PULLBACK"
 
     if bull_ok:
-        return {"code": "SCALP_LONG", "label": "LONG • STRICT PULLBACK", "trend": "BULL"}
+        return {"code": "SCALP_LONG", "label": f"LONG • {lbl_tag}", "trend": "BULL"}
     if bear_ok:
-        return {"code": "SCALP_SHORT", "label": "SHORT • STRICT PULLBACK", "trend": "BEAR"}
+        return {"code": "SCALP_SHORT", "label": f"SHORT • {lbl_tag}", "trend": "BEAR"}
     if bull_trend and near_zone:
         return {"code": "WATCH_LONG", "label": "WATCH LONG (WICK/RSI)", "trend": "BULL"}
     if bear_trend and near_zone:
@@ -2458,6 +2474,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         <button id="vwapFilterToggleBtn" type="button" class="btn btn-vwap active"><span id="vwapFilterLabel">⚡ VWAP Filter: ON</span></button>
         <button id="fundingFilterToggleBtn" type="button" class="btn btn-funding active"><span id="fundingFilterLabel">💰 Funding Filter: ON</span></button>
         <button id="htfFilterToggleBtn" type="button" class="btn btn-funding active"><span id="htfFilterLabel">🧭 1H Trend: ON</span></button>
+        <button id="entryModeToggleBtn" type="button" class="btn btn-sim-on" title="RELAXED: No wick wait (RSI 45-68 L / 32-55 S) | STRICT: Closed wick required"><span id="entryModeLabel">⚡ Entry: RELAXED</span></button>
         <button id="scalpAlertToggleBtn" type="button" class="btn btn-scalp active"><span id="scalpAlertLabel">🎯 Strict TG: ON</span></button>
         <button id="waveDensityBtn" type="button" class="btn btn-wave"><span id="waveDensityLabel">🌊 Density: HIGH</span></button>
         <button id="ribbonLightBtn" type="button" class="btn btn-light"><span id="ribbonLightLabel">💡 Ribbon Light: HIGH</span></button>
@@ -2818,7 +2835,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const WAVE_MODES = ['HIGH', 'MED', 'LOW'];
       const LIGHT_MODES = ['HIGH', 'MED', 'LOW'];
 
-      let cfg = { timeframe: '15m', long_th: 30, short_th: 70, pullback_pct: 0.15, adx_th: 20, adx_filter: true, vwap_filter: true, funding_filter: true, htf_filter: true, scalp_alerts: true };
+      let cfg = { timeframe: '15m', long_th: 30, short_th: 70, pullback_pct: 0.25, adx_th: 20, entry_mode: 'RELAXED', adx_filter: true, vwap_filter: true, funding_filter: true, htf_filter: true, scalp_alerts: true };
       let simDemoInfo = {};
       let simCfg = { enabled: true, exec_mode: 'LOCAL', initial_balance: 1000, margin: 100, leverage: 5, tp_pct: 2.0, sl_pct: 1.0, tsl_enabled: true, tsl_activation_pct: 1.0, tsl_trail_pct: 0.8, max_positions: 3, max_same_dir: 2, max_daily_loss_pct: 5.0, trigger_mode: 'ALL', auto_reverse: true, tg_sim_alerts: false };
       let coins = [];
@@ -3211,6 +3228,10 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             document.getElementById('fundingFilterLabel').textContent = `💰 Funding Filter: ${cfg.funding_filter ? 'ON' : 'OFF'}`;
             document.getElementById('htfFilterLabel').textContent = `🧭 1H Trend: ${cfg.htf_filter ? 'ON' : 'OFF'}`;
             document.getElementById('htfFilterToggleBtn').classList.toggle('active', !!cfg.htf_filter);
+            const em = (cfg.entry_mode || 'RELAXED').toUpperCase();
+            const emBtn = document.getElementById('entryModeToggleBtn');
+            emBtn.className = `btn ${em === 'RELAXED' ? 'btn-sim-on' : 'btn-vwap active'}`;
+            document.getElementById('entryModeLabel').textContent = em === 'RELAXED' ? '⚡ Entry: RELAXED' : '🔒 Entry: STRICT';
             document.getElementById('scalpAlertLabel').textContent = `🎯 Strict TG: ${cfg.scalp_alerts ? 'ON' : 'OFF'}`;
           }
           if (d.sim) renderSimulator(d.sim);
@@ -3325,6 +3346,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       document.getElementById('vwapFilterToggleBtn').addEventListener('click', () => pushCfg({ vwap_filter: !cfg.vwap_filter }));
       document.getElementById('fundingFilterToggleBtn').addEventListener('click', () => pushCfg({ funding_filter: !cfg.funding_filter }));
       document.getElementById('htfFilterToggleBtn').addEventListener('click', () => pushCfg({ htf_filter: !cfg.htf_filter }));
+      document.getElementById('entryModeToggleBtn').addEventListener('click', () => pushCfg({ entry_mode: (cfg.entry_mode === 'STRICT' ? 'RELAXED' : 'STRICT') }));
       document.getElementById('scalpAlertToggleBtn').addEventListener('click', () => pushCfg({ scalp_alerts: !cfg.scalp_alerts }));
 
       // Simulator controls
@@ -3976,6 +3998,8 @@ class WebTerminalHandler(BaseHTTPRequestHandler):
                     CONFIG["funding_filter"] = bool(body["funding_filter"])
                 if "htf_filter" in body:
                     CONFIG["htf_filter"] = bool(body["htf_filter"])
+                if body.get("entry_mode") in ("RELAXED", "STRICT"):
+                    CONFIG["entry_mode"] = body["entry_mode"]
                 if "scalp_alerts" in body:
                     CONFIG["scalp_alerts"] = bool(body["scalp_alerts"])
                 cfg_copy = dict(CONFIG)
