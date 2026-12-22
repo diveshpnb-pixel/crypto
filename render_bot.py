@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Combined VWAP + 9/21 EMA + 14-RSI + 14-ADX Scalping Terminal + AI Auto-Trading Simulator (`render_bot.py`)
+Combined VWAP + 9/21 EMA + 14-RSI + 14-ADX Scalping Terminal + Trade Dojo AI & Binance Demo API (`render_bot.py`)
 ------------------------------------------------------------------------------------------------
 - Starts with 3 Core Coins (BTC, ETH, SOL) + Custom Search & Type Coin Manager
 - Strict 15m Pullback + Closed-Candle Momentum / Rejection Confirmation
@@ -15,11 +15,15 @@ import re
 import sys
 import json
 import time
+import hmac
 import math
+import hashlib
+import secrets
 import threading
+from decimal import Decimal, ROUND_DOWN
 from concurrent.futures import ThreadPoolExecutor
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlencode
 from datetime import datetime, timezone, timedelta
 import requests
 
@@ -44,8 +48,38 @@ CONFIG = {
     "cooldown_min": int(os.getenv("TG_COOLDOWN_MIN", "15")),
 }
 
+BINANCE_DEMO_CONFIG = {
+    "api_key": (os.getenv("BINANCE_TESTNET_API_KEY") or os.getenv("BINANCE_DEMO_API_KEY") or "").strip(),
+    "api_secret": (os.getenv("BINANCE_TESTNET_API_SECRET") or os.getenv("BINANCE_DEMO_API_SECRET") or "").strip(),
+    "base_url": (os.getenv("BINANCE_TESTNET_BASE_URL") or "https://testnet.binancefuture.com").strip().rstrip("/"),
+    "from_env": bool((os.getenv("BINANCE_TESTNET_API_KEY") or os.getenv("BINANCE_DEMO_API_KEY") or "").strip()),
+}
+
+DEMO_AUTH_CONFIG = {
+    "user_id": (os.getenv("DEMO_AUTH_USER") or "admin").strip(),
+    "password": (os.getenv("DEMO_AUTH_PASS") or "123456").strip(),
+}
+DEMO_AUTH_TOKENS: set[str] = set()
+
+
+def _verify_demo_token(headers, body: dict) -> bool:
+    tok = (headers.get("X-Demo-Token") or body.get("demo_token") or "").strip()
+    if not tok:
+        return False
+    with STATE_LOCK:
+        return tok in DEMO_AUTH_TOKENS
+
+DEMO_STATUS = {
+    "connected": False,
+    "usdt_balance": None,
+    "usdt_available": None,
+    "last_sync": None,
+    "last_error": None,
+}
+
 SIM_CONFIG = {
     "enabled": os.getenv("SIM_AI_ENABLED", "true").strip().lower() in ("1", "true", "yes", "on"),
+    "exec_mode": (os.getenv("SIM_EXEC_MODE", "LOCAL").strip().upper() if os.getenv("SIM_EXEC_MODE", "LOCAL").strip().upper() in ("LOCAL", "BINANCE_DEMO") else "LOCAL"),
     "initial_balance": float(os.getenv("SIM_INITIAL_BALANCE", "1000")),
     "margin": float(os.getenv("SIM_MARGIN", "100")),
     "leverage": float(os.getenv("SIM_LEVERAGE", "5")),
@@ -447,6 +481,174 @@ def evaluate_closed_candle_confirmation(last_closed: dict, prev_closed: dict, la
 
 
 # =============================================================================
+# 3B. BINANCE FUTURES TESTNET (DEMO) API CLIENT
+# =============================================================================
+DEMO_STEP_CACHE: dict[str, str] = {}
+DEMO_SESSION = requests.Session()
+DEMO_SESSION.headers.update({"User-Agent": "JARVIS-TradeDojo-BinanceDemo/9.0"})
+
+
+def _mask_api_key(key: str) -> str:
+    k = (key or "").strip()
+    if not k:
+        return ""
+    if len(k) <= 8:
+        return "*" * len(k)
+    return f"{k[:4]}...{k[-4:]}"
+
+
+def _demo_get_creds() -> tuple[str, str, str]:
+    with STATE_LOCK:
+        key = BINANCE_DEMO_CONFIG["api_key"].strip()
+        sec = BINANCE_DEMO_CONFIG["api_secret"].strip()
+        base = BINANCE_DEMO_CONFIG["base_url"].strip().rstrip("/") or "https://testnet.binancefuture.com"
+    return key, sec, base
+
+
+def _demo_signed_request(method: str, path: str, params: dict | None = None, timeout: float = 7.0) -> tuple[bool, dict | list | None, str]:
+    key, sec, base = _demo_get_creds()
+    if not key or not sec:
+        return False, None, "Binance Testnet API Key & Secret not configured"
+
+    q = dict(params or {})
+    q["recvWindow"] = 5000
+    q["timestamp"] = int(time.time() * 1000)
+    query_str = urlencode(q)
+    sig = hmac.new(sec.encode("utf-8"), query_str.encode("utf-8"), hashlib.sha256).hexdigest()
+    full_url = f"{base}{path}?{query_str}&signature={sig}"
+    headers = {"X-MBX-APIKEY": key}
+
+    try:
+        r = DEMO_SESSION.request(method.upper(), full_url, headers=headers, timeout=timeout)
+        try:
+            data = r.json()
+        except Exception:
+            data = None
+        if r.status_code == 451:
+            return False, data, "HTTP 451 Geo-Blocked (Move Render region to Singapore or Frankfurt)"
+        if not r.ok:
+            msg = (data.get("msg") if isinstance(data, dict) else None) or f"HTTP {r.status_code}"
+            code = data.get("code") if isinstance(data, dict) else r.status_code
+            return False, data, f"Binance [{code}]: {msg}"
+        return True, data, "OK"
+    except Exception as exc:
+        return False, None, f"Network error: {exc}"
+
+
+def demo_load_step_sizes(force: bool = False) -> None:
+    if DEMO_STEP_CACHE and not force:
+        return
+    _, _, base = _demo_get_creds()
+    try:
+        r = DEMO_SESSION.get(f"{base}/fapi/v1/exchangeInfo", timeout=6.0)
+        if not r.ok:
+            return
+        info = r.json()
+        for sym_obj in info.get("symbols", []):
+            sym = sym_obj.get("symbol")
+            if not sym:
+                continue
+            for flt in sym_obj.get("filters", []):
+                if flt.get("filterType") == "LOT_SIZE" and flt.get("stepSize"):
+                    DEMO_STEP_CACHE[sym] = str(flt["stepSize"])
+                    break
+    except Exception:
+        pass
+
+
+def demo_format_qty(symbol: str, raw_qty: float, price: float) -> str:
+    demo_load_step_sizes()
+    step = DEMO_STEP_CACHE.get(symbol)
+    if not step:
+        # Sensible fallback precision based on price scale
+        if price >= 10000:
+            step = "0.001"
+        elif price >= 100:
+            step = "0.01"
+        elif price >= 1:
+            step = "0.1"
+        else:
+            step = "1"
+    try:
+        d_qty = Decimal(str(raw_qty))
+        d_step = Decimal(str(step)).normalize()
+        rounded = (d_qty / d_step).to_integral_value(rounding=ROUND_DOWN) * d_step
+        if rounded <= 0:
+            rounded = d_step
+        return format(rounded.normalize(), "f")
+    except Exception:
+        return f"{max(raw_qty, 0.001):.3f}"
+
+
+def demo_test_connection() -> tuple[bool, dict, str]:
+    ok, data, err = _demo_signed_request("GET", "/fapi/v2/balance")
+    now_str = now_ist_str()
+    if not ok or not isinstance(data, list):
+        with STATE_LOCK:
+            DEMO_STATUS["connected"] = False
+            DEMO_STATUS["last_error"] = err
+            DEMO_STATUS["last_sync"] = now_str
+        return False, dict(DEMO_STATUS), err
+
+    usdt_bal = 0.0
+    usdt_avail = 0.0
+    for row in data:
+        if row.get("asset") == "USDT":
+            usdt_bal = float(row.get("balance", 0.0))
+            usdt_avail = float(row.get("availableBalance", 0.0))
+            break
+
+    demo_load_step_sizes()
+    with STATE_LOCK:
+        DEMO_STATUS["connected"] = True
+        DEMO_STATUS["usdt_balance"] = round(usdt_bal, 2)
+        DEMO_STATUS["usdt_available"] = round(usdt_avail, 2)
+        DEMO_STATUS["last_error"] = None
+        DEMO_STATUS["last_sync"] = now_str
+        snap = dict(DEMO_STATUS)
+    return True, snap, "Connected to Binance Futures Testnet"
+
+
+def demo_place_market_order(symbol: str, side: str, raw_qty: float, price: float, leverage: int = None, reduce_only: bool = False) -> tuple[bool, dict | None, str]:
+    if leverage and not reduce_only:
+        _demo_signed_request("POST", "/fapi/v1/leverage", {"symbol": symbol, "leverage": max(1, min(100, int(leverage)))})
+
+    qty_str = demo_format_qty(symbol, raw_qty, price)
+    params = {
+        "symbol": symbol,
+        "side": side.upper(),
+        "type": "MARKET",
+        "quantity": qty_str,
+    }
+    if reduce_only:
+        params["reduceOnly"] = "true"
+
+    ok, data, err = _demo_signed_request("POST", "/fapi/v1/order", params)
+    if not ok or not isinstance(data, dict):
+        with STATE_LOCK:
+            DEMO_STATUS["last_error"] = err
+            DEMO_STATUS["last_sync"] = now_ist_str()
+        return False, None, err
+
+    # Refresh balance asynchronously or inline (fast)
+    avg_px = float(data.get("avgPrice") or 0.0)
+    exec_qty = float(data.get("executedQty") or 0.0)
+    if exec_qty <= 0:
+        exec_qty = float(qty_str)
+    result = {
+        "order_id": str(data.get("orderId", "")),
+        "avg_price": avg_px if avg_px > 0 else price,
+        "exec_qty": exec_qty,
+        "status": data.get("status", "FILLED"),
+    }
+    with STATE_LOCK:
+        DEMO_STATUS["connected"] = True
+        DEMO_STATUS["last_error"] = None
+        DEMO_STATUS["last_sync"] = now_ist_str()
+    return True, result, "OK"
+
+
+# =============================================================================
 # 4. TRADE DOJO AI AUTO-TRADING SIMULATOR ENGINE
 # =============================================================================
 def _calc_pos_pnl(pos: dict, mark_price: float) -> tuple[float, float]:
@@ -572,14 +774,30 @@ def open_sim_position(
             if same_dir_cnt >= max_same_dir:
                 return False, f"Max {side} limit ({max_same_dir}/side) reached", None
 
+        exec_mode = scfg.get("exec_mode", "LOCAL")
         notional = margin * leverage
         entry_fee = notional * (fee_pct / 100.0)
         required = margin + entry_fee
 
-        if SIM_STATE["balance"] < required:
+        if exec_mode == "LOCAL" and SIM_STATE["balance"] < required:
             return False, f"Insufficient balance (Need ${required:.2f}, Have ${SIM_STATE['balance']:.2f})", None
 
         qty = notional / entry_price
+        demo_order_id = None
+
+    if exec_mode == "BINANCE_DEMO":
+        order_side = "BUY" if side == "LONG" else "SELL"
+        ok_dm, dm_res, dm_err = demo_place_market_order(pair, order_side, qty, entry_price, leverage=int(round(leverage)), reduce_only=False)
+        if not ok_dm:
+            return False, f"Binance Demo Order Failed: {dm_err}", None
+        entry_price = dm_res["avg_price"]
+        qty = dm_res["exec_qty"]
+        demo_order_id = dm_res["order_id"]
+        notional = qty * entry_price
+        entry_fee = notional * (fee_pct / 100.0)
+        required = margin + entry_fee
+
+    with STATE_LOCK:
         tpsl_manual = False
         if side == "LONG":
             tp_price = entry_price * (1.0 + tp_pct / 100.0) if tp_pct > 0 else None
@@ -616,7 +834,7 @@ def open_sim_position(
                 sl_price = float(custom_sl_price)
                 sl_pct = round(abs(sl_price - entry_price) / entry_price * 100.0, 2)
 
-        SIM_STATE["balance"] -= required
+        SIM_STATE["balance"] = max(0.0, SIM_STATE["balance"] - required)
         SIM_STATE["total_fees"] += entry_fee
         SIM_STATE["seq"] += 1
 
@@ -626,6 +844,8 @@ def open_sim_position(
             "pair": pair,
             "side": side,
             "source": source,
+            "exec_mode": exec_mode,
+            "demo_order_id": demo_order_id,
             "reason": reason or ("AI Auto Signal" if source == "AI" else "Manual Entry"),
             "entry": entry_price,
             "mark": entry_price,
@@ -653,12 +873,14 @@ def open_sim_position(
         if scfg.get("tg_sim_alerts"):
             icon = "🟢" if side == "LONG" else "🔴"
             tg_msg = (
-                f"🤖 <b>[SIM {source}] {icon} OPEN {side} {pair}</b>\n"
+                f"🤖 <b>[{'DEMO API' if exec_mode == 'BINANCE_DEMO' else 'SIM'} {source}] {icon} OPEN {side} {pair}</b>\n"
                 f"💵 Entry: ${fmt_price(entry_price)} | Margin: ${margin:.2f} ({leverage:g}x)\n"
                 f"🎯 TP: {('$' + fmt_price(tp_price)) if tp_price else 'OFF'} | 🛑 SL: {('$' + fmt_price(sl_price)) if sl_price else 'OFF'}\n"
                 f"⚡ Reason: {pos['reason']}\n⏰ {now_ist_str()}"
             )
 
+    if exec_mode == "BINANCE_DEMO":
+        threading.Thread(target=demo_test_connection, daemon=True).start()
     if tg_msg:
         send_telegram(tg_msg)
     return True, "Opened", pos
@@ -716,9 +938,27 @@ def close_sim_position(pos_id: str, exit_price: float = None, reason: str = "MAN
         idx = next((i for i, p in enumerate(SIM_STATE["positions"]) if p["id"] == pos_id), None)
         if idx is None:
             return False, "Position not found", None
+        pos_peek = dict(SIM_STATE["positions"][idx])
+
+    px_override = exit_price
+    if pos_peek.get("exec_mode") == "BINANCE_DEMO":
+        close_side = "SELL" if pos_peek["side"] == "LONG" else "BUY"
+        ok_dm, dm_res, dm_err = demo_place_market_order(
+            pos_peek["pair"], close_side, float(pos_peek["qty"]),
+            float(exit_price or pos_peek["mark"]), reduce_only=True
+        )
+        if ok_dm and dm_res:
+            px_override = dm_res["avg_price"]
+        else:
+            print(f"[{now_ist_str()}] [DEMO CLOSE WARN] {pos_peek['pair']}: {dm_err}")
+
+    with STATE_LOCK:
+        idx = next((i for i, p in enumerate(SIM_STATE["positions"]) if p["id"] == pos_id), None)
+        if idx is None:
+            return False, "Position already closed", None
 
         pos = SIM_STATE["positions"].pop(idx)
-        px = float(exit_price) if (exit_price is not None and exit_price > 0) else float(pos["mark"])
+        px = float(px_override) if (px_override is not None and px_override > 0) else float(pos["mark"])
         scfg = dict(SIM_CONFIG)
         fee_pct = float(scfg["fee_pct"])
 
@@ -759,6 +999,7 @@ def close_sim_position(pos_id: str, exit_price: float = None, reason: str = "MAN
             "pair": pos["pair"],
             "side": pos["side"],
             "source": pos["source"],
+            "exec_mode": pos.get("exec_mode", "LOCAL"),
             "entry": pos["entry"],
             "exit": px,
             "margin": pos["margin"],
@@ -787,6 +1028,8 @@ def close_sim_position(pos_id: str, exit_price: float = None, reason: str = "MAN
 
     if tg_msg:
         send_telegram(tg_msg)
+    if pos_peek.get("exec_mode") == "BINANCE_DEMO":
+        threading.Thread(target=demo_test_connection, daemon=True).start()
     if halt_tg_msg:
         send_telegram(halt_tg_msg)
     return True, "Closed", closed_rec
@@ -999,6 +1242,17 @@ def get_sim_snapshot() -> dict:
             "positions": positions,
             "history": history,
             "latest_event": dict(SIM_STATE["latest_event"]) if SIM_STATE["latest_event"] else None,
+            "demo": {
+                "configured": bool(BINANCE_DEMO_CONFIG["api_key"] and BINANCE_DEMO_CONFIG["api_secret"]),
+                "from_env": bool(BINANCE_DEMO_CONFIG["from_env"]),
+                "masked_key": _mask_api_key(BINANCE_DEMO_CONFIG["api_key"]),
+                "base_url": BINANCE_DEMO_CONFIG["base_url"],
+                "connected": bool(DEMO_STATUS["connected"]),
+                "usdt_balance": DEMO_STATUS["usdt_balance"],
+                "usdt_available": DEMO_STATUS["usdt_available"],
+                "last_sync": DEMO_STATUS["last_sync"],
+                "last_error": DEMO_STATUS["last_error"],
+            },
         }
 
 
@@ -1870,9 +2124,12 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           <span id="simStatusPill" class="pill pill-cloud mono">AI AUTO: ACTIVE</span>
           <span id="simReadinessPill" class="pill badge-wait mono">⏳ TESTING (0/10 TRADES)</span>
           <span id="simDailyGuardPill" class="pill pill-cloud mono">🛡️ DAILY GUARD: OK</span>
+          <span id="simExecModePill" class="pill pill-tf mono">💻 MODE: LOCAL SIM</span>
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
           <button id="simResumeDailyBtn" type="button" class="btn btn-vwap active" style="display:none;">▶ Resume AI Today</button>
+          <button id="simModeSwitchBtn" type="button" class="btn btn-wave">🔄 Switch to Binance Demo</button>
+          <button id="simDemoKeyBtn" type="button" class="btn btn-light">🔑 Demo API</button>
           <button id="simManualOrderBtn" type="button" class="btn btn-sim-on">🎯 Manual Order (SL/TP)</button>
           <button id="simCloseAllBtn" type="button" class="btn btn-danger">✖ Close All Positions</button>
           <button id="simResetBtn" type="button" class="btn">🔄 Reset Wallet</button>
@@ -2088,6 +2345,72 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     </div>
   </div>
 
+  <!-- BINANCE FUTURES DEMO (TESTNET) API MODAL -->
+  <div id="demoApiModal" class="modal-backdrop">
+    <div class="modal-card">
+      <div class="modal-head">
+        <div class="modal-title mono">🔑 Binance Futures Demo (Testnet) API</div>
+        <button id="demoCloseX" type="button" class="btn" style="padding:3px 8px;">✕</button>
+      </div>
+      <div class="modal-meta mono" style="grid-template-columns: 1fr 1fr;">
+        <div><div class="text-dim" style="font-size:10px;">API STATUS</div><div id="demoModalStatus" class="text-amber">Not Configured</div></div>
+        <div><div class="text-dim" style="font-size:10px;">TESTNET USDT BAL</div><div id="demoModalBal" class="text-cyan">--</div></div>
+      </div>
+      <div id="demoModalErr" class="text-red mono" style="font-size:11px;margin-bottom:10px;display:none;"></div>
+      <div class="modal-field">
+        <label class="text-cyan"><span>Testnet Base URL</span><span class="text-dim" style="font-size:10px;">Demo Endpoint</span></label>
+        <input id="demoBaseUrlInput" type="text" class="modal-input mono" value="https://testnet.binancefuture.com" />
+      </div>
+      <div class="modal-field">
+        <label class="text-amber"><span>Binance Testnet API Key</span><span id="demoKeyHint" class="text-dim mono" style="font-size:10px;"></span></label>
+        <input id="demoApiKeyInput" type="text" class="modal-input mono" placeholder="Paste Binance Futures Testnet API Key..." autocomplete="off" />
+      </div>
+      <div class="modal-field">
+        <label class="text-red"><span>Binance Testnet Secret Key</span><span class="text-dim" style="font-size:10px;">HMAC-SHA256</span></label>
+        <input id="demoApiSecretInput" type="password" class="modal-input mono" placeholder="Paste Binance Futures Testnet Secret Key..." autocomplete="off" />
+      </div>
+      <div class="text-muted" style="font-size:11px;line-height:1.4;margin-bottom:8px;">
+        💡 Tip: Permanent setup ke liye Render Environment Variables me <code>BINANCE_TESTNET_API_KEY</code> aur <code>BINANCE_TESTNET_API_SECRET</code> save karein. Real account keys mat daalein — sirf Testnet/Demo keys use karein.
+      </div>
+      <div class="modal-actions" style="justify-content:space-between;">
+        <div style="display:flex;gap:6px;">
+          <button id="demoClearBtn" type="button" class="btn btn-danger">🗑 Clear</button>
+          <button id="demoLockBtn" type="button" class="btn">🔒 Lock</button>
+        </div>
+        <div style="display:flex;gap:8px;">
+          <button id="demoTestBtn" type="button" class="btn btn-wave">🔌 Test</button>
+          <button id="demoSaveBtn" type="button" class="btn btn-sim-on">💾 Save &amp; Use Demo</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- BINANCE DEMO LOGIN MODAL (USER ID & PASSWORD) -->
+  <div id="demoLoginModal" class="modal-backdrop">
+    <div class="modal-card" style="max-width:400px;">
+      <div class="modal-head">
+        <div class="modal-title mono">🔒 Binance Demo Login</div>
+        <button id="demoLoginCloseX" type="button" class="btn" style="padding:3px 8px;">✕</button>
+      </div>
+      <div class="text-muted" style="font-size:12px;margin-bottom:12px;">
+        Binance Demo API kholne ya switch karne ke liye apna <strong>User ID</strong> aur <strong>Password</strong> enter karein.
+      </div>
+      <div id="demoLoginErr" class="text-red mono" style="font-size:11px;margin-bottom:10px;display:none;"></div>
+      <div class="modal-field">
+        <label class="text-cyan">User ID</label>
+        <input id="demoLoginUser" type="text" class="modal-input mono" placeholder="Enter User ID..." autocomplete="username" />
+      </div>
+      <div class="modal-field">
+        <label class="text-amber">Password</label>
+        <input id="demoLoginPass" type="password" class="modal-input mono" placeholder="Enter Password..." autocomplete="current-password" />
+      </div>
+      <div class="modal-actions">
+        <button id="demoLoginCancelBtn" type="button" class="btn">Cancel</button>
+        <button id="demoLoginSubmitBtn" type="button" class="btn btn-sim-on">🔓 Unlock Demo</button>
+      </div>
+    </div>
+  </div>
+
   <div id="toastWrap" class="toast-wrap"></div>
 
   <script>
@@ -2110,7 +2433,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const LIGHT_MODES = ['HIGH', 'MED', 'LOW'];
 
       let cfg = { timeframe: '15m', long_th: 30, short_th: 70, pullback_pct: 0.15, adx_th: 20, adx_filter: true, vwap_filter: true, funding_filter: true, scalp_alerts: true };
-      let simCfg = { enabled: true, initial_balance: 1000, margin: 100, leverage: 5, tp_pct: 2.0, sl_pct: 1.0, tsl_enabled: true, tsl_activation_pct: 1.0, tsl_trail_pct: 0.8, max_positions: 3, max_same_dir: 2, max_daily_loss_pct: 5.0, trigger_mode: 'ALL', auto_reverse: true, tg_sim_alerts: false };
+      let simDemoInfo = {};
+      let simCfg = { enabled: true, exec_mode: 'LOCAL', initial_balance: 1000, margin: 100, leverage: 5, tp_pct: 2.0, sl_pct: 1.0, tsl_enabled: true, tsl_activation_pct: 1.0, tsl_trail_pct: 0.8, max_positions: 3, max_same_dir: 2, max_daily_loss_pct: 5.0, trigger_mode: 'ALL', auto_reverse: true, tg_sim_alerts: false };
       let coins = [];
       let simPositionsCache = [];
       let editingPosId = null;
@@ -2287,8 +2611,29 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           document.getElementById('simInitBalSub').textContent = `Start: ${fmtMoney(simCfg.initial_balance)}`;
         }
 
-        document.getElementById('simAvailBal').textContent = fmtMoney(sim.balance);
-        document.getElementById('simLockedMargin').textContent = `In Margin: ${fmtMoney(sim.locked_margin)}`;
+        const demoInfo = sim.demo || {};
+        simDemoInfo = demoInfo;
+        const isDemoMode = (simCfg.exec_mode === 'BINANCE_DEMO');
+        const modePill = document.getElementById('simExecModePill');
+        const switchBtn = document.getElementById('simModeSwitchBtn');
+        if (isDemoMode) {
+          modePill.textContent = demoInfo.connected ? '🟡 MODE: BINANCE DEMO (LIVE)' : '🟡 MODE: BINANCE DEMO';
+          modePill.className = 'pill badge-wait mono';
+          switchBtn.textContent = '💻 Switch to Local Sim';
+        } else {
+          modePill.textContent = '💻 MODE: LOCAL SIM';
+          modePill.className = 'pill pill-tf mono';
+          switchBtn.textContent = '🟡 Switch to Binance Demo';
+        }
+        document.getElementById('simDemoKeyBtn').textContent = demoInfo.configured ? (demoInfo.connected ? '🔑 Demo API: OK' : '🔑 Demo API: SET') : '🔑 Demo API';
+
+        if (isDemoMode && demoInfo.usdt_available != null) {
+          document.getElementById('simAvailBal').textContent = fmtMoney(demoInfo.usdt_available);
+          document.getElementById('simLockedMargin').textContent = `Testnet Bal: ${fmtMoney(demoInfo.usdt_balance)} | Margin: ${fmtMoney(sim.locked_margin)}`;
+        } else {
+          document.getElementById('simAvailBal').textContent = fmtMoney(sim.balance);
+          document.getElementById('simLockedMargin').textContent = `In Margin: ${fmtMoney(sim.locked_margin)}`;
+        }
         document.getElementById('simEquity').textContent = fmtMoney(sim.equity);
 
         const roiEl = document.getElementById('simTotalRoi');
@@ -2372,7 +2717,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             return `<tr>
               <td><strong class="mono">${p.pair}</strong><div class="text-dim" style="font-size:10px;">${p.opened_at}</div></td>
               <td class="text-center"><span class="badge ${sideCls}">${p.side}</span></td>
-              <td class="text-center"><span class="badge ${srcCls}">${p.source === 'AI' ? '🤖 AI' : '👤 MANUAL'}</span><div class="text-dim" style="font-size:10px;">${p.reason || ''}</div></td>
+              <td class="text-center"><span class="badge ${srcCls}">${p.source === 'AI' ? '🤖 AI' : '👤 MANUAL'}${p.exec_mode === 'BINANCE_DEMO' ? ' • 🟡DEMO' : ''}</span><div class="text-dim" style="font-size:10px;">${p.reason || ''}</div></td>
               <td class="text-right mono">$${fmtP(p.entry)}</td>
               <td class="text-right mono" style="font-weight:700;">$${fmtP(p.mark)}</td>
               <td class="text-right mono text-amber">$${fmtP(p.liq_price)}</td>
@@ -2409,7 +2754,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
               <td class="mono text-muted" style="font-size:11px;">${h.closed_at}</td>
               <td><strong class="mono">${h.pair}</strong></td>
               <td class="text-center"><span class="badge ${sideCls}">${h.side}</span></td>
-              <td class="text-center"><span class="badge ${h.source === 'AI' ? 'badge-purple' : 'badge-cyan'}">${h.source === 'AI' ? '🤖 AI' : '👤 MAN'}</span></td>
+              <td class="text-center"><span class="badge ${h.source === 'AI' ? 'badge-purple' : 'badge-cyan'}">${h.source === 'AI' ? '🤖 AI' : '👤 MAN'}${h.exec_mode === 'BINANCE_DEMO' ? ' • 🟡' : ''}</span></td>
               <td class="text-right mono">$${fmtP(h.entry)} → $${fmtP(h.exit)}</td>
               <td class="text-right mono">$${Number(h.margin).toFixed(0)} ×${h.leverage}</td>
               <td class="text-center"><span class="badge ${rsnCls}">${h.reason}</span></td>
@@ -2786,6 +3131,187 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         else toast('❌ ' + (d.error || 'Could not open order'));
       });
 
+      // --- BINANCE DEMO LOGIN GATE + API MODAL & MODE SWITCH ---
+      const DEMO_TOK_KEY = 'jarvis_binance_demo_token';
+      let demoAuthToken = sessionStorage.getItem(DEMO_TOK_KEY) || '';
+      let pendingDemoAction = null;
+
+      const demoLoginModal = document.getElementById('demoLoginModal');
+      const demoLoginUser = document.getElementById('demoLoginUser');
+      const demoLoginPass = document.getElementById('demoLoginPass');
+      const demoLoginErr = document.getElementById('demoLoginErr');
+
+      const demoModal = document.getElementById('demoApiModal');
+      const demoBaseIn = document.getElementById('demoBaseUrlInput');
+      const demoKeyIn = document.getElementById('demoApiKeyInput');
+      const demoSecIn = document.getElementById('demoApiSecretInput');
+
+      function demoHeaders() {
+        const h = { 'Content-Type': 'application/json' };
+        if (demoAuthToken) h['X-Demo-Token'] = demoAuthToken;
+        return h;
+      }
+
+      function clearDemoAuth() {
+        demoAuthToken = '';
+        sessionStorage.removeItem(DEMO_TOK_KEY);
+      }
+
+      function requireDemoAuth(actionFn) {
+        if (demoAuthToken) { actionFn(); return; }
+        pendingDemoAction = actionFn;
+        demoLoginErr.style.display = 'none';
+        demoLoginUser.value = '';
+        demoLoginPass.value = '';
+        demoLoginModal.classList.add('open');
+        setTimeout(() => demoLoginUser.focus(), 50);
+      }
+
+      function closeLoginModal() { demoLoginModal.classList.remove('open'); pendingDemoAction = null; }
+      document.getElementById('demoLoginCloseX').addEventListener('click', closeLoginModal);
+      document.getElementById('demoLoginCancelBtn').addEventListener('click', closeLoginModal);
+      demoLoginModal.addEventListener('click', e => { if (e.target === demoLoginModal) closeLoginModal(); });
+
+      async function submitDemoLogin() {
+        const user_id = demoLoginUser.value.trim();
+        const password = demoLoginPass.value.trim();
+        if (!user_id || !password) {
+          demoLoginErr.textContent = 'User ID aur Password dono enter karein';
+          demoLoginErr.style.display = '';
+          return;
+        }
+        const r = await fetch('/api/sim/demo-auth', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ user_id, password })
+        });
+        const d = await r.json();
+        if (d.ok && d.token) {
+          demoAuthToken = d.token;
+          sessionStorage.setItem(DEMO_TOK_KEY, demoAuthToken);
+          const nextFn = pendingDemoAction;
+          closeLoginModal();
+          toast('🔓 Binance Demo Unlocked!');
+          if (typeof nextFn === 'function') nextFn();
+        } else {
+          demoLoginErr.textContent = '❌ ' + (d.error || 'Invalid User ID or Password');
+          demoLoginErr.style.display = '';
+        }
+      }
+      document.getElementById('demoLoginSubmitBtn').addEventListener('click', submitDemoLogin);
+      demoLoginPass.addEventListener('keydown', e => { if (e.key === 'Enter') submitDemoLogin(); });
+      demoLoginUser.addEventListener('keydown', e => { if (e.key === 'Enter') demoLoginPass.focus(); });
+
+      function refreshDemoModalUi() {
+        const d = simDemoInfo || {};
+        demoBaseIn.value = d.base_url || 'https://testnet.binancefuture.com';
+        document.getElementById('demoKeyHint').textContent = d.configured ? `Saved: ${d.masked_key}${d.from_env ? ' (ENV)' : ''}` : 'Not set';
+        const stEl = document.getElementById('demoModalStatus');
+        if (d.connected) { stEl.textContent = '✅ Connected'; stEl.className = 'text-green'; }
+        else if (d.configured) { stEl.textContent = '⚠️ Key Saved (Untested/Err)'; stEl.className = 'text-amber'; }
+        else { stEl.textContent = 'Not Configured'; stEl.className = 'text-dim'; }
+        document.getElementById('demoModalBal').textContent = d.usdt_balance != null ? `${fmtMoney(d.usdt_balance)} (Avail ${fmtMoney(d.usdt_available)})` : '--';
+        const errEl = document.getElementById('demoModalErr');
+        if (d.last_error) { errEl.textContent = 'Last error: ' + d.last_error; errEl.style.display = ''; }
+        else { errEl.style.display = 'none'; }
+      }
+
+      function openDemoApiModal() {
+        demoKeyIn.value = '';
+        demoSecIn.value = '';
+        refreshDemoModalUi();
+        demoModal.classList.add('open');
+      }
+
+      document.getElementById('simDemoKeyBtn').addEventListener('click', () => {
+        requireDemoAuth(openDemoApiModal);
+      });
+      function closeDemoModal() { demoModal.classList.remove('open'); }
+      document.getElementById('demoCloseX').addEventListener('click', closeDemoModal);
+      demoModal.addEventListener('click', e => { if (e.target === demoModal) closeDemoModal(); });
+
+      async function doSwitchMode(target) {
+        if (target === 'BINANCE_DEMO' && !(simDemoInfo && simDemoInfo.configured)) {
+          openDemoApiModal();
+          toast('Pehle Binance Testnet API Key & Secret enter karein');
+          return;
+        }
+        const r = await fetch('/api/sim/config', {
+          method: 'POST', headers: demoHeaders(),
+          body: JSON.stringify({ exec_mode: target })
+        });
+        const d = await r.json();
+        if (r.status === 401 || d.auth_required) {
+          clearDemoAuth();
+          requireDemoAuth(() => doSwitchMode(target));
+          return;
+        }
+        if (d.ok) toast(target === 'BINANCE_DEMO' ? '🟡 Switched to BINANCE DEMO API mode!' : '💻 Switched to LOCAL SIM mode');
+        else toast('❌ ' + (d.error || 'Could not switch mode'));
+        poll();
+      }
+
+      document.getElementById('simModeSwitchBtn').addEventListener('click', () => {
+        const target = simCfg.exec_mode === 'BINANCE_DEMO' ? 'LOCAL' : 'BINANCE_DEMO';
+        if (target === 'BINANCE_DEMO') requireDemoAuth(() => doSwitchMode(target));
+        else doSwitchMode(target);
+      });
+
+      document.getElementById('demoSaveBtn').addEventListener('click', async () => {
+        const payload = {
+          base_url: demoBaseIn.value.trim(),
+          api_key: demoKeyIn.value.trim(),
+          api_secret: demoSecIn.value.trim(),
+          activate: true
+        };
+        const r = await fetch('/api/sim/demo-config', {
+          method: 'POST', headers: demoHeaders(),
+          body: JSON.stringify(payload)
+        });
+        const d = await r.json();
+        if (r.status === 401 || d.auth_required) {
+          closeDemoModal(); clearDemoAuth(); requireDemoAuth(openDemoApiModal); return;
+        }
+        if (d.sim && d.sim.demo) simDemoInfo = d.sim.demo;
+        refreshDemoModalUi();
+        if (d.connected) { toast('✅ Binance Demo API Connected & Activated!'); closeDemoModal(); }
+        else toast('⚠️ Saved, but connection check: ' + (d.message || 'Check keys/region'));
+        poll();
+      });
+
+      document.getElementById('demoTestBtn').addEventListener('click', async () => {
+        const r = await fetch('/api/sim/demo-test', { method: 'POST', headers: demoHeaders(), body: '{}' });
+        const d = await r.json();
+        if (r.status === 401 || d.auth_required) {
+          closeDemoModal(); clearDemoAuth(); requireDemoAuth(openDemoApiModal); return;
+        }
+        if (d.sim && d.sim.demo) simDemoInfo = d.sim.demo;
+        refreshDemoModalUi();
+        toast(d.ok ? '✅ ' + d.message : '❌ ' + (d.message || 'Connection failed'));
+        poll();
+      });
+
+      document.getElementById('demoClearBtn').addEventListener('click', async () => {
+        const r = await fetch('/api/sim/demo-config', {
+          method: 'POST', headers: demoHeaders(),
+          body: JSON.stringify({ clear_keys: true })
+        });
+        const d = await r.json();
+        if (r.status === 401 || d.auth_required) {
+          closeDemoModal(); clearDemoAuth(); requireDemoAuth(openDemoApiModal); return;
+        }
+        if (d.sim && d.sim.demo) simDemoInfo = d.sim.demo;
+        refreshDemoModalUi();
+        toast('🗑 Demo API keys cleared — switched to Local Sim');
+        poll();
+      });
+
+      document.getElementById('demoLockBtn').addEventListener('click', async () => {
+        await fetch('/api/sim/demo-logout', { method: 'POST', headers: demoHeaders(), body: '{}' });
+        clearDemoAuth();
+        closeDemoModal();
+        toast('🔒 Binance Demo locked');
+      });
+
       // Delegated clicks for Coin Delete, Manual Sim Open, Edit TP/SL, Sim Close
       document.addEventListener('click', async e => {
         const delBtn = e.target.closest('[data-del-c]');
@@ -3043,6 +3569,16 @@ class WebTerminalHandler(BaseHTTPRequestHandler):
             with STATE_LOCK:
                 if "enabled" in body:
                     SIM_CONFIG["enabled"] = bool(body["enabled"])
+                if body.get("exec_mode") in ("LOCAL", "BINANCE_DEMO"):
+                    if body["exec_mode"] == "BINANCE_DEMO":
+                        tok = (self.headers.get("X-Demo-Token") or body.get("demo_token") or "").strip()
+                        if tok not in DEMO_AUTH_TOKENS:
+                            self._send_json({"ok": False, "auth_required": True, "error": "Binance Demo login required"}, status=401)
+                            return
+                        if not (BINANCE_DEMO_CONFIG["api_key"] and BINANCE_DEMO_CONFIG["api_secret"]):
+                            self._send_json({"ok": False, "error": "Add Binance Testnet API Key & Secret first"}, status=400)
+                            return
+                    SIM_CONFIG["exec_mode"] = body["exec_mode"]
                 if "margin" in body:
                     v = float(body["margin"])
                     if 1.0 <= v <= 1_000_000.0:
@@ -3169,6 +3705,71 @@ class WebTerminalHandler(BaseHTTPRequestHandler):
                 SIM_STATE["last_close_ts"] = {}
                 SIM_STATE["latest_event"] = None
             self._send_json({"ok": True, "sim": get_sim_snapshot()})
+            return
+
+        if path == "/api/sim/demo-auth":
+            uid = str(body.get("user_id", "")).strip()
+            pwd = str(body.get("password", "")).strip()
+            valid_u = hmac.compare_digest(uid, DEMO_AUTH_CONFIG["user_id"])
+            valid_p = hmac.compare_digest(pwd, DEMO_AUTH_CONFIG["password"])
+            if not (valid_u and valid_p):
+                self._send_json({"ok": False, "error": "Invalid User ID or Password"}, status=401)
+                return
+            tok = secrets.token_hex(24)
+            with STATE_LOCK:
+                DEMO_AUTH_TOKENS.add(tok)
+                if len(DEMO_AUTH_TOKENS) > 50:
+                    DEMO_AUTH_TOKENS.pop()
+            self._send_json({"ok": True, "token": tok, "message": "Unlocked Binance Demo"})
+            return
+
+        if path == "/api/sim/demo-logout":
+            tok = (self.headers.get("X-Demo-Token") or body.get("demo_token") or "").strip()
+            if tok:
+                with STATE_LOCK:
+                    DEMO_AUTH_TOKENS.discard(tok)
+            self._send_json({"ok": True})
+            return
+
+        if path == "/api/sim/demo-config":
+            if not _verify_demo_token(self.headers, body):
+                self._send_json({"ok": False, "auth_required": True, "error": "Login required for Binance Demo"}, status=401)
+                return
+            with STATE_LOCK:
+                if "api_key" in body and str(body["api_key"]).strip():
+                    BINANCE_DEMO_CONFIG["api_key"] = str(body["api_key"]).strip()
+                    BINANCE_DEMO_CONFIG["from_env"] = False
+                if "api_secret" in body and str(body["api_secret"]).strip():
+                    BINANCE_DEMO_CONFIG["api_secret"] = str(body["api_secret"]).strip()
+                    BINANCE_DEMO_CONFIG["from_env"] = False
+                if "base_url" in body and str(body["base_url"]).strip():
+                    url_val = str(body["base_url"]).strip().rstrip("/")
+                    if url_val.startswith("https://"):
+                        BINANCE_DEMO_CONFIG["base_url"] = url_val
+                        DEMO_STEP_CACHE.clear()
+                if body.get("clear_keys"):
+                    BINANCE_DEMO_CONFIG["api_key"] = ""
+                    BINANCE_DEMO_CONFIG["api_secret"] = ""
+                    BINANCE_DEMO_CONFIG["from_env"] = False
+                    DEMO_STATUS["connected"] = False
+                    DEMO_STATUS["usdt_balance"] = None
+                    DEMO_STATUS["usdt_available"] = None
+                    SIM_CONFIG["exec_mode"] = "LOCAL"
+                elif body.get("activate"):
+                    if BINANCE_DEMO_CONFIG["api_key"] and BINANCE_DEMO_CONFIG["api_secret"]:
+                        SIM_CONFIG["exec_mode"] = "BINANCE_DEMO"
+            ok_conn, st_snap, msg_conn = (False, {}, "Keys cleared")
+            if BINANCE_DEMO_CONFIG["api_key"] and BINANCE_DEMO_CONFIG["api_secret"]:
+                ok_conn, st_snap, msg_conn = demo_test_connection()
+            self._send_json({"ok": True, "connected": ok_conn, "message": msg_conn, "demo": st_snap, "sim": get_sim_snapshot()})
+            return
+
+        if path == "/api/sim/demo-test":
+            if not _verify_demo_token(self.headers, body):
+                self._send_json({"ok": False, "auth_required": True, "error": "Login required for Binance Demo"}, status=401)
+                return
+            ok_conn, st_snap, msg_conn = demo_test_connection()
+            self._send_json({"ok": ok_conn, "message": msg_conn, "demo": st_snap, "sim": get_sim_snapshot()}, status=200 if ok_conn else 400)
             return
 
         if path == "/api/sim/resume-daily":
