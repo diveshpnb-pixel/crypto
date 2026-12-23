@@ -101,6 +101,7 @@ SIM_CONFIG = {
     "max_daily_loss_pct": float(os.getenv("SIM_MAX_DAILY_LOSS_PCT", "5.0")),
     "fee_pct": float(os.getenv("SIM_FEE_PCT", "0.05")),
     "trigger_mode": os.getenv("SIM_TRIGGER_MODE", "ALL").strip().upper() or "ALL",
+    "one_pos_per_coin": os.getenv("SIM_ONE_POS_PER_COIN", "true").strip().lower() in ("1", "true", "yes", "on"),
     "auto_reverse": os.getenv("SIM_AUTO_REVERSE", "true").strip().lower() in ("1", "true", "yes", "on"),
     "tg_sim_alerts": os.getenv("SIM_TG_ALERTS", "false").strip().lower() in ("1", "true", "yes", "on"),
 }
@@ -916,10 +917,15 @@ def open_sim_position(
         if margin <= 0 or leverage < 1:
             return False, "Invalid margin or leverage", None
 
-        # Avoid duplicate same-side open position for AI
-        existing_same = next((p for p in SIM_STATE["positions"] if p["coin"] == coin and p["side"] == side), None)
-        if existing_same and source == "AI":
-            return False, "Position already open", None
+        # Avoid duplicate same-side position (or ANY position on the same coin when 1 Pos/Coin is ON)
+        if scfg.get("one_pos_per_coin", True):
+            existing_any = next((p for p in SIM_STATE["positions"] if p["coin"] == coin), None)
+            if existing_any and source == "AI":
+                return False, f"1 Pos/Coin active: {coin} already has an open {existing_any['side']} position", None
+        else:
+            existing_same = next((p for p in SIM_STATE["positions"] if p["coin"] == coin and p["side"] == side), None)
+            if existing_same and source == "AI":
+                return False, "Position already open", None
 
         _sync_daily_guard_locked()
         if source == "AI" and SIM_STATE.get("daily_loss_halted"):
@@ -1500,6 +1506,7 @@ def process_sim_tick(scanned_rows: list[dict]):
         already_same = False
         in_cooldown = False
 
+        one_pos_per_coin = bool(scfg.get("one_pos_per_coin", True))
         with STATE_LOCK:
             for p in SIM_STATE["positions"]:
                 if p["coin"] == coin:
@@ -1507,6 +1514,8 @@ def process_sim_tick(scanned_rows: list[dict]):
                         already_same = True
                     elif auto_reverse:
                         opp_ids.append(p["id"])
+                    elif one_pos_per_coin:
+                        already_same = True  # Block opposite-side hedge on same coin
             last_closed = SIM_STATE["last_close_ts"].get(coin, 0.0)
             if now_ts - last_closed < 60.0 and not opp_ids:
                 in_cooldown = True
@@ -2605,6 +2614,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             <option value="RSI_ONLY">RSI Signals Only</option>
           </select>
         </div>
+        <button id="simOnePosCoinBtn" type="button" class="btn btn-sim-on" title="Lock AI to max 1 position per coin (blocks hedging LONG+SHORT together)"><span id="simOnePosCoinLabel">🔒 1 Pos/Coin: ON</span></button>
         <button id="simReverseBtn" type="button" class="btn btn-funding active"><span id="simReverseLabel">🔄 Auto-Reverse: ON</span></button>
         <button id="simTgAlertBtn" type="button" class="btn"><span id="simTgAlertLabel">✈️ Sim TG: OFF</span></button>
       </div>
@@ -2837,7 +2847,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
       let cfg = { timeframe: '15m', long_th: 30, short_th: 70, pullback_pct: 0.25, adx_th: 20, entry_mode: 'RELAXED', adx_filter: true, vwap_filter: true, funding_filter: true, htf_filter: true, scalp_alerts: true };
       let simDemoInfo = {};
-      let simCfg = { enabled: true, exec_mode: 'LOCAL', initial_balance: 1000, margin: 100, leverage: 5, tp_pct: 2.0, sl_pct: 1.0, tsl_enabled: true, tsl_activation_pct: 1.0, tsl_trail_pct: 0.8, max_positions: 3, max_same_dir: 2, max_daily_loss_pct: 5.0, trigger_mode: 'ALL', auto_reverse: true, tg_sim_alerts: false };
+      let simCfg = { enabled: true, exec_mode: 'LOCAL', initial_balance: 1000, margin: 100, leverage: 5, tp_pct: 2.0, sl_pct: 1.0, tsl_enabled: true, tsl_activation_pct: 1.0, tsl_trail_pct: 0.8, max_positions: 3, max_same_dir: 2, max_daily_loss_pct: 5.0, trigger_mode: 'ALL', one_pos_per_coin: true, auto_reverse: true, tg_sim_alerts: false };
       let coins = [];
       let simPositionsCache = [];
       let editingPosId = null;
@@ -3007,6 +3017,10 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           setVal('simInitBalInput', simCfg.initial_balance);
           setVal('simTriggerSelect', simCfg.trigger_mode);
 
+          const onePosOn = simCfg.one_pos_per_coin !== false;
+          const onePosBtn = document.getElementById('simOnePosCoinBtn');
+          onePosBtn.className = `btn ${onePosOn ? 'btn-sim-on' : 'btn-sim-off'}`;
+          document.getElementById('simOnePosCoinLabel').textContent = `🔒 1 Pos/Coin: ${onePosOn ? 'ON' : 'OFF'}`;
           document.getElementById('simReverseLabel').textContent = `🔄 Auto-Reverse: ${simCfg.auto_reverse ? 'ON' : 'OFF'}`;
           document.getElementById('simReverseBtn').classList.toggle('active', !!simCfg.auto_reverse);
           document.getElementById('simTgAlertLabel').textContent = `✈️ Sim TG: ${simCfg.tg_sim_alerts ? 'ON' : 'OFF'}`;
@@ -3371,6 +3385,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       });
       document.getElementById('simInitBalInput').addEventListener('change', e => pushSimCfg({ initial_balance: parseFloat(e.target.value) }));
       document.getElementById('simTriggerSelect').addEventListener('change', e => pushSimCfg({ trigger_mode: e.target.value }));
+      document.getElementById('simOnePosCoinBtn').addEventListener('click', () => pushSimCfg({ one_pos_per_coin: !(simCfg.one_pos_per_coin !== false) }));
       document.getElementById('simReverseBtn').addEventListener('click', () => pushSimCfg({ auto_reverse: !simCfg.auto_reverse }));
       document.getElementById('simTgAlertBtn').addEventListener('click', () => pushSimCfg({ tg_sim_alerts: !simCfg.tg_sim_alerts }));
 
@@ -4079,6 +4094,8 @@ class WebTerminalHandler(BaseHTTPRequestHandler):
                         SIM_CONFIG["initial_balance"] = round(v, 2)
                 if body.get("trigger_mode") in ("ALL", "SCALP_ONLY", "RSI_ONLY"):
                     SIM_CONFIG["trigger_mode"] = body["trigger_mode"]
+                if "one_pos_per_coin" in body:
+                    SIM_CONFIG["one_pos_per_coin"] = bool(body["one_pos_per_coin"])
                 if "auto_reverse" in body:
                     SIM_CONFIG["auto_reverse"] = bool(body["auto_reverse"])
                 if "tg_sim_alerts" in body:
